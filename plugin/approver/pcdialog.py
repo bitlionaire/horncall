@@ -35,7 +35,7 @@ TEXTS = {
 GROUND, PANEL, BORDER, INSET = "#0E1013", "#171A1F", "#2A2F37", "#0B0D10"
 TEXT, MUTED, APPROVE, DENY = "#E8E6E1", "#9AA0A8", "#46A758", "#E5484D"
 FACTION_COLORS = {"claude": "#D97757", "gemini": "#3186FF", "copilot": "#A371F7", "codex": "#ECEEF1",
-                  "codebuddy": "#32E6B9", "crush": "#F060F0", "opencode": "#7FDD3C"}
+                  "codebuddy": "#32E6B9", "opencode": "#7FDD3C"}
 
 
 def can_show() -> bool:

@@ -2,7 +2,9 @@ import io
 import json
 import os
 
-from approver import agents, hook, install, protocol
+import pytest
+
+from approver import agents, cli, hook, install, protocol, setup
 
 
 def test_gemini_shell_maps_to_bash_and_answers_in_gemini_format():
@@ -117,22 +119,26 @@ def test_codebuddy_speaks_claudes_format():
     assert protocol.codename("s", "codebuddy").split()[0] in protocol.FACTION_RANKS["codebuddy"]
 
 
-def test_install_crush_keeps_the_users_lines_and_quotes_paths(tmp_path, monkeypatch):
+@pytest.mark.parametrize("target", ["crush", "all"])
+def test_uninstall_still_removes_the_hook_of_a_retired_agent(tmp_path, monkeypatch, capsys, target):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     rc = tmp_path / "crush" / "crushrc"
     rc.parent.mkdir()
-    rc.write_text("permissions allow view\n", encoding="utf-8")
-    install.install_crush()
-    install.install_crush()  # twice: still one block
-    text = rc.read_text(encoding="utf-8")
-    assert text.startswith("permissions allow view\n") and text.count(install.CRUSH_BEGIN) == 1
-    line = next(l for l in text.splitlines() if l.startswith("hook add PreToolUse"))
-    assert "--timeout 1900" in line and "--matcher '^(bash|edit" in line
-    command = install.crush_commands()[0]
-    assert "\\" not in command and command.startswith("'") and command.endswith("hook crush")  # Crush's shell eats backslashes
-    assert len(install.crush_commands()) == 5 and install.state("crush") == "here"
-    assert install.uninstall_crush() and rc.read_text(encoding="utf-8") == "permissions allow view\n"
-    assert not install.crush_installed()
+    rc.write_text(f"permissions allow view\n\n{install.CRUSH_BEGIN}\nhook add PreToolUse\n{install.CRUSH_END}\n",
+                  encoding="utf-8")
+    monkeypatch.setattr(install, "INSTALLERS", {})  # "all" must not touch the real configs of the other agents
+    monkeypatch.setattr(setup, "uninstall_claude_plugin", lambda: "")
+    monkeypatch.setattr(setup, "remove_app_dir", lambda: "")
+    if target == "crush":
+        monkeypatch.setattr(install, "INSTALLERS", {"claude": (None, None, None)})
+    cli.main(["uninstall", target])
+    assert rc.read_text(encoding="utf-8") == "permissions allow view\n" and "removed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args", [["hook", "crush"], ["event", "crush", "idle"], ["posttool", "crush"]])
+def test_an_old_hook_of_a_retired_agent_has_no_opinion(capsys, args):
+    assert cli.main(args) is None  # exit 0: an argparse error (2) would read as "deny"
+    assert capsys.readouterr().out == ""
 
 
 def test_gemini_ask_user_is_a_card_for_the_phone():
@@ -164,20 +170,6 @@ def test_opencode_question_is_a_card_for_the_phone():
     # The tool's end sends the same payload: same fingerprint, so the card leaves the phone.
     again = oc.parse(raw)
     assert protocol.order_fp(again.session_id, again.tool, again.tool_input) == protocol.order_fp(q.session_id, q.tool, q.tool_input)
-
-
-def test_crush_adapter_names_tools_and_leaves_reads_alone():
-    crush = agents.get("crush")
-    hi = crush.parse({"tool_name": "bash", "tool_input": {"command": "rm -rf build"}, "cwd": "/r", "session_id": "s"})
-    assert hi.tool == "Bash" and hi.tool_input["command"] == "rm -rf build"
-    assert crush.parse({"tool_name": "edit", "tool_input": {"file_path": "a.py", "old_string": "a", "new_string": "b"},
-                        "session_id": "s"}).tool == "Edit"
-    assert crush.parse({"tool_name": "view", "tool_input": {"file_path": "a.py"}, "session_id": "s"}) is None
-    q = crush.parse({"tool_name": "question", "session_id": "s", "tool_input": {"questions": [
-        {"label": "DB", "type": "single_choice", "question": "Which?", "choices": [{"id": "1", "label": "SQLite"}]}]}})
-    assert q.tool == "AskUserQuestion" and q.notify_only and not q.answered_later
-    assert q.tool_input["questions"][0] == {"header": "DB", "question": "Which?", "options": [{"id": "1", "label": "SQLite"}]}
-    assert crush.allow() == {"decision": "allow"} and crush.deny("no") == {"decision": "deny", "reason": "no"}
 
 
 def test_install_opencode_plugin_file(tmp_path, monkeypatch):
@@ -309,7 +301,9 @@ def test_task_events_send_working_then_idle_with_duration(monkeypatch, approver_
 
 def test_idle_sends_the_answer_only_when_replies_are_on(tmp_path, approver_home):
     from approver.config import Config, State
-    config = Config(server="https://x", key="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", device_name="PC")
+    # remote=False: with remote control on, the answer is always sent (test_remote_hook.py)
+    config = Config(server="https://x", key="AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", device_name="PC",
+                    remote=False)
     config.save()
     State(mode="on").save()
     sent = []
@@ -459,3 +453,24 @@ def test_copilot_answer_in_terminal_matches_the_phone_question():
                    "toolResult": {"resultType": "success"}})
     assert protocol.order_fp(asked.session_id, asked.tool, asked.tool_input) == \
         protocol.order_fp(ran.session_id, ran.tool, ran.tool_input)
+
+
+def test_opencode_plugin_sends_phone_prompt_without_logging():
+    from pathlib import Path
+    import approver
+    text = (Path(approver.__file__).parent / "opencode_plugin.ts").read_text(encoding="utf-8")
+    assert ".prompt" in text and "ctx.session.prompt(" in text
+    assert "console." not in text
+    assert text.count("appendFileSync(") == 1  # capture mode only, never the prompt text
+
+
+@pytest.mark.parametrize("agent", ["codex", "codebuddy"])
+def test_install_says_changed_hooks_need_approval_again(tmp_path, monkeypatch, capsys, agent):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    monkeypatch.setenv("CODEBUDDY_CONFIG_DIR", str(tmp_path / ".codebuddy"))
+    cli.main(["install", agent])
+    assert install.REAPPROVE_NOTE in capsys.readouterr().out
+    monkeypatch.setattr(setup.install, "preview", lambda a: [])
+    monkeypatch.setitem(install.INSTALLERS, agent, (lambda: None,) + install.INSTALLERS[agent][1:])
+    [tool] = [t for t in setup.detect_tools() if t.id == agent]
+    assert install.REAPPROVE_NOTE in tool.hook_up()

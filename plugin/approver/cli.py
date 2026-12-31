@@ -9,9 +9,11 @@ import time
 import urllib.parse
 
 from . import __version__, agents as agent_registry, crypto, phones, protocol
-from .config import Config, State, config_path, home_dir, write_secret
+from .config import Config, State, config_path, forget_serve, home_dir, write_secret
 from .link import Link
 from .transport import Ntfy
+
+RETIRED_AGENTS = ("crush",)  # no longer supported; their old hooks may still be installed (install.RETIRED)
 
 PAIR_SCHEME = "horncall://pair"
 
@@ -90,6 +92,7 @@ def cmd_pair(args) -> None:
         if not getattr(args, "open", False):
             print("Already paired — showing the existing code (use --new for a fresh key).")
     else:
+        forget_serve()  # a new key starts with nothing allowed
         config = Config(key=crypto.new_key())
     if args.server:
         config.server = args.server
@@ -130,6 +133,7 @@ def cmd_pair(args) -> None:
 
 
 def cmd_unpair(args) -> None:
+    forget_serve()
     config_path().unlink(missing_ok=True)
     State().save()
     print("Unpaired. The key has been deleted.")
@@ -194,7 +198,7 @@ def cmd_on(args) -> None:
         config = Config.load()
         wait = f"{config.noscreen_wait_s} s, then they ask here in the terminal" if config.noscreen_wait_s else \
             "up to the full timeout (phone only)"
-        print(f"No screen here (SSH?): Codex, Gemini, Copilot, CodeBuddy and Crush wait for the phone {wait}. "
+        print(f"No screen here (SSH?): Codex, Gemini, Copilot and CodeBuddy wait for the phone {wait}. "
               f"Change: {command()} noscreen <seconds>|off")
 
 
@@ -215,7 +219,7 @@ def cmd_replies(args) -> None:
     config.save()
     if config.send_replies:
         print("Replies ON — when a task ends, the phone shows the first lines of the AI's answer "
-              "(plain text, encrypted, at most 240 characters).")
+              "(plain text, encrypted, at most 1500 characters).")
     else:
         print("Replies OFF — the phone only hears that the task is done.")
 
@@ -240,10 +244,35 @@ def cmd_deny_stops(args) -> None:
         config.deny_stops = args.switch == "on"
         config.save()
     if config.deny_stops:
-        print("deny-stops: on - a deny from the phone also stops Claude Code until you write to it again.")
+        print("deny-stops: on - a deny from the phone also stops Claude Code and Copilot until you write to them again.")
     else:
         print("deny-stops: off - after a deny the AI does not retry or work around it, and goes on with the rest "
               "of the task if it can.")
+
+
+REMOTE_MAX_MIN = 120
+
+
+def remote_line(config) -> str:
+    if not config.remote:
+        return "remote: off - a finished task only reports to the phone"
+    return (f"remote: on - a finished task waits up to {config.remote_wait_min} min for the next instruction "
+            "from the phone (only while approvals go to the phone) and sends the start of the AI's answer "
+            "(encrypted, max 1500 characters)")
+
+
+def cmd_remote(args) -> None:
+    config = _require_config()
+    if args.action in ("on", "off"):
+        config.remote = args.action == "on"
+    elif args.action == "wait":
+        if args.minutes is None or not args.minutes.isdigit() or not 1 <= int(args.minutes) <= REMOTE_MAX_MIN:
+            print(f"Give minutes from 1 to {REMOTE_MAX_MIN}, e.g. {command()} remote wait 30")
+            sys.exit(1)
+        config.remote_wait_min = int(args.minutes)
+    if args.action is not None:
+        config.save()
+    print(remote_line(config))
 
 
 def cmd_pcdialog(args) -> None:
@@ -299,7 +328,98 @@ def cmd_phones(args) -> None:
     print(f"Remove one (e.g. an old phone or reinstall): {command()} phones forget <start of its key>")
 
 
+def cmd_serve_task(args) -> None:
+    """`serve --install-task` / `--uninstall-task` (+ `--dry-run`): start at logon, see autostart.py."""
+    from pathlib import Path
+    from . import autostart
+    if args.install_task and args.uninstall_task:
+        sys.exit("Choose one: --install-task or --uninstall-task.")
+    if args.action is not None:
+        sys.exit("--install-task and --uninstall-task cannot be combined with a serve sub-command.")
+    if not (args.install_task or args.uninstall_task):
+        sys.exit("--dry-run needs --install-task or --uninstall-task (plain `serve --dry-run` changes nothing and is refused).")
+    where = f"HKCU\\{autostart.RUN_KEY}, value '{autostart.VALUE_NAME}'"
+    try:
+        autostart.require_windows()
+        if args.uninstall_task:
+            if args.dry_run:
+                print(f"Dry run, nothing changed. This would remove {where} and {autostart.launcher_path()}")
+                return
+            removed = autostart.uninstall()
+            print("Removed: serve no longer starts at your logon." if removed else "serve was not set to start at logon.")
+            return
+        config = _require_config()
+        if not config.serve["projects"]:
+            sys.exit(f"Not installed: no folder is allowed yet. Add one first: {command()} serve allow-dir <path>")
+        # This interpreter, not the hooks' base one: serve needs the packages of the private venv (or pip's).
+        python = Path(sys.executable)
+        if not python.with_name("pythonw.exe").is_file():
+            sys.exit(f"Not installed: no pythonw.exe next to {python}; serve would open a console window.")
+        plugin_dir = Path(__file__).resolve().parent.parent
+        if args.dry_run:
+            print(f"Dry run, nothing changed. This would set {where} to:")
+            print(autostart.run_command(str(python), str(autostart.launcher_path())))
+            return
+        autostart.install(str(python), str(plugin_dir))
+    except ValueError as exc:
+        print(f"Not allowed: {exc}")
+        sys.exit(1)
+    except OSError as exc:
+        print(f"Autostart not changed (Windows refused it: {exc}).")
+        sys.exit(1)
+    print("Installed: serve starts at your logon, without a console window (no administrator needed).")
+    print(f"Remove it: {command()} serve --uninstall-task")
+
+
+def cmd_serve(args) -> None:
+    if args.install_task or args.uninstall_task or args.dry_run:
+        return cmd_serve_task(args)
+    if args.action is None:  # plain `serve`: run the loop
+        from . import serve
+        sys.exit(serve.main())
+    config = _require_config()
+    from . import catalog
+    try:
+        if args.action == "allow-dir":
+            ais = [a.strip() for a in args.ai.split(",") if a.strip()] if args.ai is not None else catalog.supported_ais()
+            project = catalog.add_dir(config, args.path, ais, args.name, args.auto)
+            config.save_serve()
+            print(f"Allowed for the phone: {project.name}  ({', '.join(project.ais)})  id {project.pid}")
+            if project.auto:
+                print("AUTO: tasks from the phone in this folder run without questions. Only this PC can set that.")
+            return
+        if args.action == "allow-ai":
+            catalog.allow_ai(config, args.name)
+            config.save_serve()
+            print(f"The phone may now see {args.name}. Each folder still needs it: {command()} serve allow-dir <path> --ai ...")
+            return
+        if args.action == "remove":
+            entry = catalog.remove(config, args.key)
+            config.save_serve()
+            print(f"Removed from the phone's list: {entry['name']}")
+            return
+    except ValueError as exc:
+        print(f"Not allowed: {exc}")
+        sys.exit(1)
+    if not config.serve["projects"]:
+        print(f"Nothing is allowed: the phone can start no task. Add a folder: {command()} serve allow-dir <path>")
+        return
+    print(f"AIs the phone may see: {', '.join(config.serve['ais']) or 'none'}")
+    print("Folders the phone may start tasks in:")
+    for entry in config.serve["projects"]:
+        pid = protocol.project_id(entry["path"])
+        missing = "  (folder missing: not offered)" if not os.path.isdir(entry["path"]) else ""
+        mode = "  AUTO (no questions asked)" if entry.get("auto") else ""
+        print(f"  {pid}  {entry['name']}  [{', '.join(entry['ais'])}]{mode}{missing}")
+    print(f"Remove one: {command()} serve remove <name or id>")
+
+
 def cmd_status(args) -> None:
+    if getattr(args, "json", False):
+        import json
+        from . import statusjson
+        print(json.dumps(statusjson.build(args.folder)))  # ASCII escapes: safe in any console code page
+        return
     config = Config.load()
     state = State.load()
     if config is None:
@@ -316,12 +436,13 @@ def cmd_status(args) -> None:
     print(f"timeout: {config.timeout_s}s, on timeout: {config.on_timeout}")
     print(f"replies: {'on — a finished task sends the start of the answer' if config.send_replies else 'off'}"
           f"  (change: {command()} replies on|off)")
-    window = "on — Codex/Gemini/Copilot/CodeBuddy/Crush requests also open a window here" if config.pc_dialog else         "off (back on: the phone app's switch, or pcdialog on)"
+    window = "on — Codex/Gemini/Copilot/CodeBuddy requests also open a window here" if config.pc_dialog else         "off (back on: the phone app's switch, or pcdialog on)"
     print(f"pc window: {window}"
           f"  (change: {command()} pcdialog on|off)")
     review = ("follow — in \"Approve for me\" Codex's reviewer decides, risky commands still ask the phone"
               if config.codex_auto_review == "follow" else "always-ask — every Codex permission question asks the phone")
     print(f"codex auto-review: {review}  (change: {command()} codex-review follow|always-ask)")
+    print(f"{remote_line(config)}  (change: {command()} remote on|off|wait N)")
     from . import pcdialog
     no_screen = f"{config.noscreen_wait_s} s on the phone, then the terminal" if config.noscreen_wait_s else "phone only"
     here = "" if pcdialog.can_show() else "  <- this machine has no screen"
@@ -341,6 +462,10 @@ def cmd_status(args) -> None:
     from . import compat
     for warning in compat.floor_warnings([a.split(" ")[0] for a in agents]):
         print(f"warning: {warning}")
+    for name in (a.split(" ")[0] for a in agents):
+        if install.outdated(name):
+            print(f"warning: {name} hooks are from an older version (the phone cannot send it instructions) — run: "
+                  f"{command()} setup")
     if "plugin" in claude:
         # The hooks.json Claude really runs: its cached copy of a ZIP install, else this install's own file.
         root = install.zip_install_root()
@@ -489,6 +614,8 @@ def cmd_install(args) -> None:
         return
     print(f"{args.agent}: Horncall hook added to {path}")
     print(f"Restart that tool. Its permission questions go to the phone while `{command()} on` is set.")
+    if args.agent in ("codex", "codebuddy"):
+        print(install.REAPPROVE_NOTE)
 
 
 def cmd_update(args) -> None:
@@ -531,13 +658,16 @@ def cmd_setup(args) -> None:
 def cmd_uninstall(args) -> None:
     from . import install
     if args.agent != "all":
-        _, undo, _ = install.INSTALLERS[args.agent]
+        undo = install.RETIRED.get(args.agent) or install.INSTALLERS[args.agent][1]
         print(f"{args.agent}: hook removed" if undo() else f"{args.agent}: no Horncall hook found")
         return
     # Everything this installation added: hooks of every AI, the Claude plugin, the program folder.
     from . import setup
     for name, (_, undo, _) in install.INSTALLERS.items():
         print(f"{name}: removed" if undo() else f"{name}: nothing to remove")
+    for name, undo in install.RETIRED.items():
+        if undo():
+            print(f"{name}: removed")
     print(setup.uninstall_claude_plugin())
     print(setup.remove_app_dir())
     print(f"Your pairing and settings stay in {home_dir()} — delete that folder too to remove everything "
@@ -574,7 +704,10 @@ def build_parser(prog: str = "approver") -> argparse.ArgumentParser:
     p = sub.add_parser("off", help="use the normal dialog on this PC")
     p.add_argument("--hours", type=float, help="only for N hours (at most 24), then requests go to the phone again")
     p.set_defaults(func=cmd_off)
-    sub.add_parser("status", help="show pairing and mode").set_defaults(func=cmd_status)
+    p = sub.add_parser("status", help="show pairing and mode")
+    p.add_argument("--json", action="store_true", help="one JSON object for other tools (no secrets)")
+    p.add_argument("--folder", help="with --json: also tell whether the phone may use this folder")
+    p.set_defaults(func=cmd_status)
     p = sub.add_parser("replies", help="send the start of the AI's answer with the task-done note (off by default)")
     p.add_argument("switch", choices=["on", "off"])
     p.set_defaults(func=cmd_replies)
@@ -588,9 +721,14 @@ def build_parser(prog: str = "approver") -> argparse.ArgumentParser:
     p = sub.add_parser("codex-review", help="Codex \"Approve for me\": follow its reviewer (no cards) or always ask the phone")
     p.add_argument("mode", nargs="?", choices=["follow", "always-ask"])
     p.set_defaults(func=cmd_codex_review)
-    p = sub.add_parser("deny-stops", help="a deny from the phone stops Claude Code's turn (on, default) or lets it go on without that step (off)")
+    p = sub.add_parser("deny-stops", help="a deny from the phone stops Claude Code's and Copilot's turn (on, default) or lets it go on without that step (off)")
     p.add_argument("switch", nargs="?", choices=["on", "off"])
     p.set_defaults(func=cmd_deny_stops)
+    p = sub.add_parser("remote", help="a finished task waits for the next instruction from the phone (on, default), "
+                                      "off, or wait N = minutes to wait")
+    p.add_argument("action", nargs="?", choices=["on", "off", "wait"])
+    p.add_argument("minutes", nargs="?")
+    p.set_defaults(func=cmd_remote)
     p = sub.add_parser("noscreen", help="where no PC window can open (SSH): seconds for the phone before the terminal asks")
     p.add_argument("value", help="seconds (default 120), or off = phone only")
     p.set_defaults(func=cmd_noscreen)
@@ -598,6 +736,26 @@ def build_parser(prog: str = "approver") -> argparse.ArgumentParser:
     p.add_argument("action", nargs="?", choices=["list", "forget"], default="list")
     p.add_argument("key", nargs="?", help="start of the key fingerprint to forget, e.g. EA:85")
     p.set_defaults(func=cmd_phones)
+    p = sub.add_parser("serve", help="run the loop that starts tasks from the phone; sub-commands set which folders and AIs it may use "
+                                      "(empty = nothing)")
+    p.add_argument("--install-task", action="store_true", help="start serve at your logon (Windows, current user, no administrator needed)")
+    p.add_argument("--uninstall-task", action="store_true", help="stop starting serve at logon")
+    p.add_argument("--dry-run", action="store_true", help="with --install-task/--uninstall-task: print what would change, change nothing")
+    p.set_defaults(func=cmd_serve)
+    serve_sub = p.add_subparsers(dest="action", required=False)
+    q = serve_sub.add_parser("allow-dir", help="allow a project folder for the phone")
+    q.add_argument("path", help="project folder (must exist)")
+    q.add_argument("--ai", help="comma list of AIs for this folder (default: all supported)")
+    q.add_argument("--name", help="name the phone shows (default: the folder name)")
+    q.add_argument("--auto", action="store_true", help="AUTO: tasks from the phone here run without questions (PC only)")
+    q.set_defaults(func=cmd_serve)
+    q = serve_sub.add_parser("allow-ai", help="let the phone see an AI (each folder still needs it)")
+    q.add_argument("name")
+    q.set_defaults(func=cmd_serve)
+    serve_sub.add_parser("list", help="show what the phone may start").set_defaults(func=cmd_serve)
+    q = serve_sub.add_parser("remove", help="forget a folder by name or id")
+    q.add_argument("key")
+    q.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("test", help="send a test request to the phone")
     p.add_argument("--timeout", type=int, default=60)
@@ -633,7 +791,8 @@ def build_parser(prog: str = "approver") -> argparse.ArgumentParser:
     p.add_argument("--print", action="store_true", help="only show what would be written, change nothing")
     p.set_defaults(func=cmd_install)
     p = sub.add_parser("uninstall", help="disconnect an AI agent, or 'all' to remove everything Horncall added")
-    p.add_argument("agent", choices=agents + ["all"])
+    # RETIRED agents stay removable (a hook an older version added) but are not listed in the help.
+    p.add_argument("agent", choices=agents + list(RETIRED_AGENTS) + ["all"], metavar="{%s}" % ",".join(agents + ["all"]))
     p.set_defaults(func=cmd_uninstall)
 
     def cmd_help(_args) -> None:
@@ -655,6 +814,9 @@ def build_parser(prog: str = "approver") -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, prog: str = "approver") -> None:
+    given = sys.argv[1:] if argv is None else argv
+    if len(given) > 1 and given[0] in ("hook", "event", "posttool") and given[1] in RETIRED_AGENTS:
+        return  # a hook an older version installed: no opinion (an argparse error, exit 2, would mean "deny")
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8")

@@ -55,7 +55,7 @@ def hook_command(agent: str, args: str | None = None, powershell: bool = False) 
 
 
 def posix_command(args: str) -> str:
-    """The command line for agents that run hooks through a POSIX shell, also on Windows (Crush's own shell, Git Bash
+    """The command line for agents that run hooks through a POSIX shell, also on Windows (Git Bash
     for CodeBuddy): there a bare backslash escapes the next letter, so paths go in single quotes with forward slashes."""
     sq = lambda p: "'" + str(p).replace("\\", "/").replace("'", "'\\''") + "'"  # noqa: E731
     if packaged():
@@ -141,13 +141,17 @@ def gemini_settings() -> Path:
 # MCP: agents.Gemini decides which ones. ask_user (Gemini 0.28+): its question to the user, shown on the phone.
 GEMINI_MATCHER = "run_shell_command|write_file|replace|ask_user|mcp_.*"
 
+# The task-end hook may wait for the next instruction from the phone (remote_wait_min, at most 120 min) + 60 s,
+# so a changed setting never needs a reinstall.
+REMOTE_HOOK_TIMEOUT_S = 120 * 60 + 60
+
 # event → (matcher, command args after the launcher, timeout ms, description)
 GEMINI_HOOKS = {
     "BeforeTool": (GEMINI_MATCHER, "hook gemini", 1_900_000, "Ask the phone (Horncall) before risky tools"),
     # After a tool ran: a question answered in the terminal leaves the phone at once, not at the end of the task.
     "AfterTool": (GEMINI_MATCHER, "posttool gemini", 15_000, "Drop the phone card (Horncall) of a question answered here"),
     "BeforeAgent": (None, "event gemini working", 15_000, "Tell the phone (Horncall) a task started"),
-    "AfterAgent": (None, "event gemini idle", 15_000, "Tell the phone (Horncall) a task finished"),
+    "AfterAgent": (None, "event gemini idle", REMOTE_HOOK_TIMEOUT_S * 1000, "Tell the phone (Horncall) a task finished"),
 }
 
 
@@ -200,7 +204,7 @@ def copilot_file_content() -> dict:
         "permissionRequest": entry("hook copilot", 1900),
         # Task start/end for the work timer and HP; after-tool drops a phone card answered in the terminal.
         "userPromptSubmitted": entry("event copilot working", 15),
-        "agentStop": entry("event copilot idle", 15),
+        "agentStop": entry("event copilot idle", REMOTE_HOOK_TIMEOUT_S),
         "postToolUse": entry("posttool copilot", 15),
         "postToolUseFailure": entry("posttool copilot", 15),
     }}
@@ -235,6 +239,12 @@ def copilot_installed() -> bool:
 
 # --- OpenAI Codex CLI: ~/.codex/hooks.json (Claude Code's hook format) ---------------------------
 
+
+# Codex and CodeBuddy run a changed hook only after the user approves it again: until then it is skipped silently.
+REAPPROVE_NOTE = ("Changed hooks must be approved again in /hooks, otherwise commands from the phone "
+                  "silently do nothing.")
+
+
 def codex_hooks_file() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
 
@@ -246,7 +256,7 @@ CODEX_HOOKS = {
     # Also runs after a command that exits non-zero (docs): a question answered in the terminal leaves the phone.
     "PostToolUse": ("*", "posttool codex", 15),
     "UserPromptSubmit": (None, "event codex working", 15),
-    "Stop": (None, "event codex idle", 15),
+    "Stop": (None, "event codex idle", REMOTE_HOOK_TIMEOUT_S),
 }
 
 
@@ -359,13 +369,17 @@ CLAUDE_HOOKS = {
     "PostToolUse": ("*", "posttool claude", 15),
     "PostToolUseFailure": ("*", "posttool claude", 15),  # a failed command is answered too: the card must go
     "UserPromptSubmit": (None, "event claude working", 15),
-    "Stop": (None, "event claude idle", 15),
+    "Stop": (None, "event claude idle", REMOTE_HOOK_TIMEOUT_S),
 }
 
 
-# Task start/end only report to the phone: Claude runs them in the background ("async"), so a slow network or a
-# slow shell never holds up the prompt ("Running UserPromptSubmit hooks…"). Permission hooks must block.
-CLAUDE_ASYNC = {"UserPromptSubmit", "Stop"}
+# Task start only reports to the phone: Claude runs it in the background ("async"), so a slow network or a
+# slow shell never holds up the prompt ("Running UserPromptSubmit hooks..."). Permission hooks must block, and so
+# must Stop (0.9.0): it may wait for the next instruction from the phone and answer with it.
+CLAUDE_ASYNC = {"UserPromptSubmit"}
+# Shown by Claude Code instead of "Running Stop hooks..." while the hook waits for the phone. Static text,
+# the same as in the plugin's hooks.json.
+CLAUDE_STATUS_MESSAGE = {"Stop": "Horncall: waiting for your phone - move the mouse to take over"}
 
 
 def claude_definitions() -> dict:
@@ -374,6 +388,8 @@ def claude_definitions() -> dict:
         hook = {"type": "command", "command": hook_command("claude", args), "timeout": timeout}
         if event in CLAUDE_ASYNC:
             hook["async"] = True
+        if event in CLAUDE_STATUS_MESSAGE:
+            hook["statusMessage"] = CLAUDE_STATUS_MESSAGE[event]
         definition = {"hooks": [hook]}
         out[event] = {"matcher": matcher, **definition} if matcher else definition
     return out
@@ -402,6 +418,8 @@ def plugin_exec_hooks(python: Path, launcher: Path) -> dict:
         hook = {"type": "command", "command": str(python), "args": [str(launcher), *args.split()], "timeout": timeout}
         if event in CLAUDE_ASYNC:
             hook["async"] = True
+        if event in CLAUDE_STATUS_MESSAGE:
+            hook["statusMessage"] = CLAUDE_STATUS_MESSAGE[event]
         group = {"hooks": [hook]}
         out[event] = [{"matcher": matcher, **group} if matcher else group]
     return {"hooks": out}
@@ -527,7 +545,7 @@ CODEBUDDY_HOOKS = {
     "PermissionRequest": ("*", "hook codebuddy", 1900),
     "PostToolUse": ("*", "posttool codebuddy", 15),
     "UserPromptSubmit": (None, "event codebuddy working", 15),
-    "Stop": (None, "event codebuddy idle", 15),
+    "Stop": (None, "event codebuddy idle", REMOTE_HOOK_TIMEOUT_S),
 }
 
 
@@ -562,37 +580,16 @@ def codebuddy_installed() -> bool:
     return bool(codebuddy_commands())
 
 
-# --- Crush: `hook add` lines in its Bash-like ~/.config/crush/crushrc ------------------------------------
-# Crush runs a hook's command through its own POSIX shell (posix_command: quoted forward-slash paths).
-# Our lines sit between two marker comments, so install replaces and uninstall removes exactly them.
+# --- Crush (no longer supported): only removal of the block an older version added ------------------------
+# Our lines in its ~/.config/crush/crushrc sit between two marker comments.
 
 CRUSH_BEGIN = "# >>> horncall: phone approvals (remove with: horncall uninstall crush)"
 CRUSH_END = "# <<< horncall"
-# Tools that change things (reads and lookups never go to the phone); `question` gets a card only.
-CRUSH_MATCHER = "^(bash|edit|multiedit|write|download|fetch|web_fetch|lsp_rename|lsp_replace_symbol|question|mcp_.*)$"
-CRUSH_HOOKS = {  # event: (matcher, args, timeout)
-    "PreToolUse": (CRUSH_MATCHER, "hook crush", 1900),
-    "PostToolUse": ("^question$", "posttool crush", 15),  # its question answered: the card leaves the phone
-    "TurnStart": (None, "event crush working", 15),
-    "TurnEnd": (None, "event crush idle", 15),
-    "StopFailure": (None, "event crush idle", 15),  # a turn ended by a provider error: no TurnEnd comes
-}
 
 
 def crush_rc() -> Path:
     base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
     return Path(base) / "crush" / "crushrc"
-
-
-def crush_block() -> str:
-    lines = [CRUSH_BEGIN]
-    for event, (matcher, args, timeout) in CRUSH_HOOKS.items():
-        match = f" --matcher '{matcher}'" if matcher else ""
-        # Crush shows a hook's name while it runs: say what it waits for (our lines are found by the markers).
-        name = "'horncall: answer on your phone'" if event == "PreToolUse" else MARK
-        command = re.sub(r'(["$`\\])', r"\\\1", posix_command(args))  # it sits inside crushrc's double quotes
-        lines.append(f'hook add {event} --name {name}{match} --command "{command}" --timeout {timeout}')
-    return "\n".join(lines + [CRUSH_END]) + "\n"
 
 
 def _crush_without_ours(text: str) -> str:
@@ -602,37 +599,12 @@ def _crush_without_ours(text: str) -> str:
     return (text[:start] + text[end + len(CRUSH_END):].lstrip("\n")).rstrip("\n") + ("\n" if text[:start].strip() else "")
 
 
-def install_crush() -> Path:
-    path = crush_rc()
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    backup = path.with_name(path.name + ".horncall-backup")
-    if path.exists() and not backup.exists():
-        shutil.copy2(path, backup)
-    rest = _crush_without_ours(text).rstrip("\n")
-    path.write_text((rest + "\n\n" if rest else "") + crush_block(), encoding="utf-8")
-    return path
-
-
 def uninstall_crush() -> bool:
     path = crush_rc()
     if not path.exists() or CRUSH_BEGIN not in path.read_text(encoding="utf-8"):
         return False
     path.write_text(_crush_without_ours(path.read_text(encoding="utf-8")), encoding="utf-8")
     return True
-
-
-def crush_commands() -> list[str]:
-    path = crush_rc()
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    start, end = text.find(CRUSH_BEGIN), text.find(CRUSH_END)
-    if start < 0 or end < start:
-        return []
-    return [re.sub(r"\\(.)", r"\1", c) for c in re.findall(r'--command "((?:[^"\\]|\\.)*)"', text[start:end])]
-
-
-def crush_installed() -> bool:
-    return bool(crush_commands())
 
 
 # --- opencode 2: our plugin file in its config's plugins/ folder (loaded automatically) -----------------
@@ -699,7 +671,6 @@ def opencode_installed() -> bool:
 INSTALLERS = {
     "claude": (install_claude, uninstall_claude, claude_installed),
     "opencode": (install_opencode, uninstall_opencode, opencode_installed),
-    "crush": (install_crush, uninstall_crush, crush_installed),
     "codebuddy": (install_codebuddy, uninstall_codebuddy, codebuddy_installed),
     "gemini": (install_gemini, uninstall_gemini, gemini_installed),
     "copilot": (install_copilot, uninstall_copilot, copilot_installed),
@@ -707,18 +678,42 @@ INSTALLERS = {
     "claude-statusline": (install_claude_statusline, uninstall_claude_statusline, claude_statusline_installed),
 }
 
+# Agents no longer supported: `uninstall <name>` and `uninstall all` still take their hook away.
+RETIRED = {"crush": uninstall_crush}
+
 # Our commands currently in each tool's configuration (to tell "installed here" from "an older copy").
 COMMANDS = {"claude": claude_commands, "gemini": gemini_commands, "copilot": copilot_commands, "codex": codex_commands,
-            "codebuddy": codebuddy_commands, "crush": crush_commands, "opencode": opencode_commands,
+            "codebuddy": codebuddy_commands, "opencode": opencode_commands,
             "claude-statusline": claude_statusline_commands}
 
 
+def outdated(agent: str) -> bool:
+    """Installed by an older version: the AI would cut the task-end wait short (or, opencode, ignore the answer)."""
+    try:
+        if agent == "opencode":
+            path = opencode_plugin_file()
+            return path.is_file() and path.read_text(encoding="utf-8") != opencode_plugin_text()
+        found = {"claude": (claude_settings, "Stop", "timeout", 1), "codex": (codex_hooks_file, "Stop", "timeout", 1),
+                 "codebuddy": (codebuddy_settings, "Stop", "timeout", 1),
+                 "gemini": (gemini_settings, "AfterAgent", "timeout", 1000),
+                 "copilot": (copilot_hook_file, "agentStop", "timeoutSec", 1)}.get(agent)
+        if found is None:
+            return False
+        file, event, key, unit = found
+        entries = _load_json(file()).get("hooks", {}).get(event, [])
+        hooks = [h for entry in entries for h in entry.get("hooks", [entry])]
+        return any(OUR_COMMAND.search(str(h.get("command") or h.get("bash") or ""))
+                   and h.get(key, 0) < REMOTE_HOOK_TIMEOUT_S * unit for h in hooks)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def state(agent: str) -> str:
-    """'missing', 'here' (runs this installation) or 'elsewhere' (hooks of an older copy in another folder)."""
+    """'missing', 'here' (runs this installation) or 'elsewhere' (hooks of an older copy or version: write again)."""
     commands = COMMANDS[agent]()
     if not commands:
         return "missing"
-    return "here" if all(points_here(c) for c in commands) else "elsewhere"
+    return "here" if all(points_here(c) for c in commands) and not outdated(agent) else "elsewhere"
 
 
 def preview(agent: str) -> list[tuple[Path, str]]:
@@ -731,8 +726,6 @@ def preview(agent: str) -> list[tuple[Path, str]]:
         changes = [(codex_hooks_file(), {"hooks": {e: [d] for e, d in codex_definitions().items()}})]
     elif agent == "codebuddy":
         changes = [(codebuddy_settings(), {"hooks": {e: [d] for e, d in codebuddy_definitions().items()}})]
-    elif agent == "crush":
-        return [(crush_rc(), crush_block())]
     elif agent == "opencode":
         return [(opencode_plugin_file(), opencode_plugin_text())]
     elif agent == "copilot":

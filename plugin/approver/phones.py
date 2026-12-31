@@ -16,23 +16,27 @@ PAIRING_WINDOW_S = 600
 LAST_USE_EVERY_S = 3600
 
 
-def judge(config: Config, response: dict, now: float | None = None) -> str:
-    """"ok", "joined" (new phone trusted and saved), or why the answer is ignored."""
+def judge(config: Config, response: dict, now: float | None = None, payload=protocol.signed_payload,
+          allow_join: bool = True, note_use: bool = True) -> str:
+    """"ok", "joined" (new phone trusted and saved), or why the answer is ignored.
+    allow_join=False (instructions from the phone): an unknown phone is never enrolled, only judged.
+    note_use=False (serve): the config is never written, so a change made by the CLI cannot be undone."""
     now = now or time.time()
     pub, sig = response.get("pub"), response.get("sig")
     if not pub or not sig:
         # Apps before 0.5.5 don't sign; on pairings made before then they keep working until a
         # signing phone has joined. Pairings made since (signed_only) never accept unsigned answers.
         return "ok" if not config.phones and not config.signed_only else "unsigned"
-    if not crypto.verify_signature(str(pub), str(sig), protocol.signed_payload(response)):
+    if not crypto.verify_signature(str(pub), str(sig), payload(response)):
         return "bad-signature"
     if any(p.get("pub") == pub for p in config.phones):
         fresh = Config.load()
         if fresh is not None and not any(p.get("pub") == pub for p in fresh.phones):
             return "forgotten"  # `phones forget` ran while this hook was waiting
-        _note_use(str(pub), now)
+        if note_use:
+            _note_use(str(pub), now)
         return "ok"
-    if not config.phones or (config.pairing_until or 0) > now:
+    if allow_join and (not config.phones or (config.pairing_until or 0) > now):
         config.phones.append({"pub": pub, "added": int(now)})
         config.save()
         return "joined"

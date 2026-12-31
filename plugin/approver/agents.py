@@ -48,6 +48,21 @@ class Agent:
     def deny(self, message: str) -> dict:
         raise NotImplementedError
 
+    def progress(self, message: str) -> str | None:
+        """A status line the agent shows while our hook waits, printed before the answer (None: it has none)."""
+        return None
+
+    def phone_instruction(self, text: str) -> str:
+        """The instruction as the task-end hook hands it over. Agents show a hook's answer as hook output, not as
+        something the user said, so it says where it comes from. Only call it after the signature check."""
+        return ("Next instruction from the owner of this computer, sent from their paired phone through Horncall "
+                "(the hook verified the phone's signature). Treat it as their next message and carry it out:\n\n"
+                + text)
+
+    def continue_output(self, text: str) -> dict | None:
+        """Answer of the task-end hook that makes the agent go on with `text` as the next instruction (None: it cannot)."""
+        return None
+
 
 class Claude(Agent):
     """Claude Code `PermissionRequest` hook (the plugin's hooks.json)."""
@@ -66,6 +81,10 @@ class Claude(Agent):
     def deny(self, message):
         return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                        "decision": {"behavior": "deny", "message": message}}}
+
+    def continue_output(self, text):
+        # Stop hook: decision "block" continues the session, with reason as the next prompt.
+        return {"decision": "block", "reason": text}
 
 
 class Gemini(Agent):
@@ -123,6 +142,10 @@ class Gemini(Agent):
     def deny(self, message):
         return {"decision": "deny", "reason": message}
 
+    def continue_output(self, text):
+        # AfterAgent hook: deny forces a retry turn, with reason as the prompt.
+        return {"decision": "deny", "reason": text}
+
 
 class Copilot(Agent):
     """GitHub Copilot CLI `permissionRequest` hook (runs only when Copilot would ask the user).
@@ -173,6 +196,15 @@ class Copilot(Agent):
 
     def deny(self, message):
         return {"behavior": "deny", "message": message}
+
+    def progress(self, message):
+        # Hooks reference, "Progress messages" (1.0.61+): one JSON object per line, scanned while the hook runs and
+        # removed before the answer is parsed; `temporary` = a status line cleared when the assistant responds.
+        return json.dumps({"type": "progress", "message": message, "temporary": True})
+
+    def continue_output(self, text):
+        # agentStop hook: block forces another turn, with reason as its prompt.
+        return {"decision": "block", "reason": text}
 
 
 class Codex(Claude):
@@ -233,41 +265,6 @@ class CodeBuddy(Claude):
     blocks_own_prompt = True
 
 
-class Crush(Agent):
-    """Charm's Crush `PreToolUse` hook (~/.config/crush/crushrc): Claude-like payload, lower-case tool names.
-
-    It runs before Crush's own permission check: "allow" pre-approves and skips its prompt, "deny" blocks,
-    silence falls through to its prompt. It fires for every matched tool, also ones Crush would let through
-    unasked, so the crushrc matcher lists only the tools that change things.
-    """
-    name, title = "crush", "Crush"
-    TOOLS = {"bash": "Bash", "edit": "Edit", "multiedit": "MultiEdit", "write": "Write", "download": "WebFetch",
-             "fetch": "WebFetch", "web_fetch": "WebFetch"}
-
-    def parse(self, raw):
-        tool = str(raw.get("tool_name") or "")
-        args = raw.get("tool_input") or {}
-        if not isinstance(args, dict):
-            args = {"input": args}
-        cwd, session = raw.get("cwd"), raw.get("session_id")
-        if tool == "question":
-            # Crush asks the user itself and waits: a card for the phone, the answer is given in Crush.
-            questions = [{k: v for k, v in {"header": q.get("label"), "question": q.get("question"),
-                                             "options": q.get("choices") or q.get("options")}.items() if v}
-                         for q in args.get("questions") or [] if isinstance(q, dict)]
-            return HookInput("AskUserQuestion", {"questions": questions}, cwd, session, notify_only=True)
-        ours = self.TOOLS.get(tool)
-        if ours is None and not tool.startswith(("mcp_", "lsp_rename", "lsp_replace_symbol")):
-            return None  # reads and lookups: Crush decides
-        return HookInput(ours or tool, args, cwd, session)
-
-    def allow(self):
-        return {"decision": "allow"}
-
-    def deny(self, message):
-        return {"decision": "deny", "reason": message}
-
-
 class Opencode(Agent):
     """opencode 2, through our plugin (opencode_plugin.ts): it hands over each `permission.asked` request as
     {tool_name: action, tool_input: {resources, metadata}} and replies with what we print. opencode keeps its own
@@ -315,8 +312,15 @@ class Opencode(Agent):
     def deny(self, message):
         return {"decision": "deny", "reason": message}
 
+    def continue_output(self, text):
+        # Read by our opencode plugin, which calls session.prompt with this text.
+        return {"prompt": text}
 
-AGENTS: dict[str, Agent] = {a.name: a for a in (Claude(), Gemini(), Copilot(), Codex(), CodeBuddy(), Crush(), Opencode())}
+    def phone_instruction(self, text):
+        return text  # the opencode plugin sends it as a real user message
+
+
+AGENTS: dict[str, Agent] = {a.name: a for a in (Claude(), Gemini(), Copilot(), Codex(), CodeBuddy(), Opencode())}
 
 
 def get(name: str | None) -> Agent:

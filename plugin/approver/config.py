@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -47,6 +48,12 @@ def config_path() -> Path:
     return home_dir() / "config.json"
 
 
+def serve_path() -> Path:
+    """The phone's allowlist (`serve` settings). Its own file: an older add-on that rewrites config.json
+    drops keys it does not know."""
+    return home_dir() / "serve.json"
+
+
 def state_path() -> Path:
     return home_dir() / "state.json"
 
@@ -57,6 +64,96 @@ def log_path() -> Path:
 
 def venv_dir() -> Path:
     return home_dir() / "venv"
+
+
+SERVE_DEFAULTS = {"projects": [], "ais": [], "max_parallel": 1, "job_timeout_s": 1800, "resume_ttl_days": 14,
+                  "queue_max": 5}
+
+
+def _whole(value, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return default
+    try:
+        return max(low, min(high, int(value)))
+    except ValueError:
+        return default
+
+
+def clean_serve(raw) -> dict:
+    """The `serve` section with defaults filled in; anything of the wrong type is dropped, never trusted."""
+    out = {key: list(value) if isinstance(value, list) else value for key, value in SERVE_DEFAULTS.items()}
+    if not isinstance(raw, dict):
+        return out
+    projects = []
+    for item in (raw["projects"] if isinstance(raw.get("projects"), list) else []):
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
+            continue
+        ais = [a for a in item.get("ais") or [] if isinstance(a, str)] if isinstance(item.get("ais"), list) else []
+        name = item.get("name") if isinstance(item.get("name"), str) and item["name"] else Path(item["path"]).name
+        row = {"path": item["path"], "name": name, "ais": ais, "auto": item.get("auto") is True}
+        if isinstance(item.get("real"), str) and item["real"]:
+            row["real"] = item["real"]  # folder identity recorded by `serve allow-dir` (catalog.recheck)
+        projects.append(row)
+    out["projects"] = projects
+    out["ais"] = [a for a in raw["ais"] if isinstance(a, str)] if isinstance(raw.get("ais"), list) else []
+    out["max_parallel"] = _whole(raw.get("max_parallel"), 1, 1, 3)
+    out["job_timeout_s"] = _whole(raw.get("job_timeout_s"), 1800, 60, 7200)
+    out["resume_ttl_days"] = _whole(raw.get("resume_ttl_days"), 14, 1, 90)
+    out["queue_max"] = _whole(raw.get("queue_max"), 5, 1, 20)
+    return out
+
+
+def _load_serve(legacy) -> dict:
+    """serve.json, normalised. Missing or unreadable = nothing allowed. `legacy` is a `serve` section still in
+    config.json (unreleased code): moved over once, only while serve.json does not exist."""
+    try:
+        return clean_serve(json.loads(serve_path().read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        return clean_serve(None)
+    if not isinstance(legacy, dict):
+        return clean_serve(None)
+    serve = clean_serve(legacy)
+    try:
+        _write_serve(serve)
+    except OSError:
+        return clean_serve(None)
+    return serve
+
+
+def _write_serve(serve: dict) -> None:
+    """Atomic: a unique temp file (CLI commands may run side by side), synced and made private before it
+    replaces the old one (the ACL travels with the file)."""
+    path = serve_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(serve, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        _restrict_acl(tmp)
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:  # Windows: `serve` is reading the old file right now
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def forget_serve() -> None:
+    """Drop the allowlist (unpair, a new pairing key)."""
+    serve_path().unlink(missing_ok=True)
 
 
 @dataclass
@@ -95,6 +192,17 @@ class Config:
     # "no" usually means the whole thing goes the wrong way). `deny-stops off`: the AI is told not to retry or work
     # around it, and goes on with the rest of the task if it can.
     deny_stops: bool = True
+    # 0.9.0 remote control: while the mode is on, a finished task waits up to remote_wait_min minutes for the next
+    # instruction from the phone and hands it to the AI (owner 2026-12-14). `remote off`: task ends only report.
+    remote: bool = True
+    remote_wait_min: int = 30
+    # That wait ends as soon as somebody uses this PC's keyboard or mouse (Windows), so the AI's chat is free again;
+    # false in config.json: wait the whole remote_wait_min (owner 2026-12-26).
+    remote_yield_on_input: bool = True
+    # 0.10 remote control (stage B): the projects and AIs the phone may start. Only this PC's `serve` commands
+    # change it; the phone cannot add to it. Normalised by clean_serve() on load. Only the in-memory view: it is
+    # stored in serve.json by save_serve(), never by save() (a hook's old copy must not bring a removed row back).
+    serve: dict = field(default_factory=lambda: clean_serve(None))
 
     @classmethod
     def load(cls) -> "Config | None":
@@ -108,11 +216,20 @@ class Config:
         if known.get("timeout_s") == 120:
             known["timeout_s"] = 1800  # the default before 0.5.7, saved into every config
         known.setdefault("signed_only", False)  # saved by a plugin without signatures: keep its grace period
+        # Saved by a plugin without remote control: an update never starts waiting for the phone by itself.
+        known.setdefault("remote", False)
+        known["serve"] = _load_serve(known.get("serve"))  # missing or garbage -> safe defaults (empty allowlist)
         return cls(**known)
 
     def save(self) -> None:
-        _write_private(config_path(), json.dumps(asdict(self), indent=2))
+        data = asdict(self)
+        del data["serve"]
+        _write_private(config_path(), json.dumps(data, indent=2))
         _restrict_acl(config_path())
+
+    def save_serve(self) -> None:
+        """Only the PC's `serve` commands call this."""
+        _write_serve(self.serve)
 
 
 @dataclass
@@ -144,10 +261,17 @@ class State:
         return self.on_until is None or now < self.on_until
 
 
-def _write_private(path: Path, text: str) -> None:
+def _write_private(path: Path, text: str, sync: bool = False) -> None:
+    """sync=True: the data is on disk (flush + fsync) before the file replaces the old one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    if sync:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+    else:
+        tmp.write_text(text, encoding="utf-8")
     try:
         os.chmod(tmp, 0o600)
     except OSError:

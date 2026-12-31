@@ -22,8 +22,14 @@ function run(args: string[], input: unknown, onDone?: (stdout: string) => void) 
   const child = spawn(COMMAND[0], [...COMMAND.slice(1), ...args], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true })
   let out = ""
   child.stdout?.on("data", (chunk) => (out += chunk))
-  child.on("close", () => onDone?.(out))
-  child.on("error", () => onDone?.(""))
+  let finished = false // 'error' and 'close' can both fire: answer once
+  const finish = (text: string) => {
+    if (finished) return
+    finished = true
+    onDone?.(text)
+  }
+  child.on("close", () => finish(out))
+  child.on("error", () => finish(""))
   child.stdin?.on("error", () => {}) // the hook may exit before reading (mode off): not an error
   child.stdin?.end(JSON.stringify(input))
   return child
@@ -124,7 +130,20 @@ export default {
             busy.add(data.sessionID)
             run(["event", AGENT, "working"], { session_id: data.sessionID, cwd })
           } else if (String(event.type).startsWith("session.execution.") && busy.delete(data.sessionID)) {
-            run(["event", AGENT, "idle"], { session_id: data.sessionID, cwd })
+            // The idle hook waits for the phone; its stdout is {"prompt": "<text>"} when the phone sent an
+            // instruction. ctx.session.prompt is opencode 2.2.7's "session.prompt" (payload: text); the text is never logged.
+            const sessionID = data.sessionID
+            run(["event", AGENT, "idle"], { session_id: sessionID, cwd }, (stdout) => {
+              let prompt: unknown
+              try {
+                prompt = JSON.parse(stdout || "{}").prompt
+              } catch {}
+              if (typeof prompt !== "string" || !prompt) return
+              if (busy.has(sessionID)) return // a newer turn already started (typed in opencode): do not queue a second one
+              try { // a missing/changed API must never throw out of the child's close handler
+                Promise.resolve(ctx.session.prompt({ sessionID, text: prompt })).catch(() => {})
+              } catch {}
+            })
           }
         }
       } catch {}

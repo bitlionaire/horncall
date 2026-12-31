@@ -7,6 +7,7 @@ off they must cost nothing, so this checks the mode before importing the rest (c
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,29 @@ def _is_on() -> bool:
     return state.get("mode") == "on" and (until is None or time.time() < until)
 
 
+# Agents whose task-end hook can continue the session (agents.Agent.continue_output); duplicated in
+# hooks/approver_launcher.py, which must not import the package. opencode has its own plugin.
+REMOTE_AGENTS = ("claude", "codex", "codebuddy", "gemini", "copilot", "opencode")
+# `codebuddy -p` exits right after its Stop hook and the detached sender dies with it: always send in the foreground.
+KILLS_BACKGROUND = ("codebuddy",)
+
+
+def remote_foreground(args: list[str]) -> bool:
+    """`event <agent> idle` with remote control on must stay in the foreground: its stdout is the agent's answer.
+    Also for KILLS_BACKGROUND agents, whatever the setting."""
+    if len(args) < 3 or args[0] != "event" or args[2] != "idle" or args[1] not in REMOTE_AGENTS:
+        return False
+    if args[1] in KILLS_BACKGROUND:
+        return True
+    if os.environ.get("HORNCALL_JOB") == "1":  # a headless job of `serve` never waits for an instruction
+        return False
+    try:
+        config = json.loads((home_dir() / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and config.get("remote", True) is not False
+
+
 def background_flags() -> list[str]:
     """Interpreter flags for the background sender. Not -I: it also drops the user site-packages and PYTHONPATH,
     so `pip install --user horncall` couldn't import itself and every task report died silently (review of 0.7.3).
@@ -34,7 +58,6 @@ def background_flags() -> list[str]:
 def _event_in_background(args: list[str]) -> None:
     """`event …` only tells the phone: imports and the network send run in a detached process and the hook
     returns at once (same as hooks/approver_launcher.py run_event_in_background, which explains why)."""
-    import os
     import subprocess
     t = time.time()
     try:
@@ -57,6 +80,7 @@ def _event_in_background(args: list[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    called_at = time.time()
     args = sys.argv[1:] if argv is None else argv
     if args[:1] == ["statusline"]:
         from .statusline import main as statusline
@@ -64,9 +88,12 @@ def main(argv: list[str] | None = None) -> int:
     if args[:1] in (["hook"], ["event"], ["posttool"]):
         if not _is_on():
             return 0  # let the agent show its normal dialog / carry on
-        if args[:1] == ["event"] and argv is None:
+        if args[:1] == ["event"] and argv is None and not remote_foreground(args):
             _event_in_background(args)
             return 0
+        if args[:1] == ["event"] and argv is None:
+            # Foreground idle (remote control): status ordering compares the moment the agent called.
+            os.environ["HORNCALL_EVENT_T"] = repr(called_at)
         if args[:1] == ["posttool"]:
             pending = home_dir() / "pending"
             if not pending.is_dir() or not any(pending.iterdir()):

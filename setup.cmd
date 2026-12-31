@@ -5,11 +5,13 @@ setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
 set PY=
-where py >nul 2>nul && set PY=py -3
-if not defined PY where python >nul 2>nul && set PY=python
+rem Each candidate is run, not just looked up: the Microsoft Store's "python" alias is on PATH but is no Python.
+for %%C in ("py -3" "python" "python3") do if not defined PY %%~C -c "import sys, venv; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set PY=%%~C
+rem Installed without "Add python.exe to PATH": the standard folders.
+for /d %%D in ("%LOCALAPPDATA%\Programs\Python\Python3*" "%ProgramFiles%\Python3*") do if not defined PY "%%~D\python.exe" -c "import sys, venv; sys.exit(sys.version_info < (3, 10))" >nul 2>nul && set PY="%%~D\python.exe"
 if not defined PY (
   echo Python 3.10 or newer is needed: https://www.python.org/downloads/
-  echo During installation tick "Add python.exe to PATH", then run setup.cmd again.
+  echo Install it, then run setup.cmd again.
   pause
   exit /b 1
 )

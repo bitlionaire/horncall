@@ -15,6 +15,7 @@ import time
 import venv
 from pathlib import Path
 
+CALLED_AT = time.time()  # the moment the agent called this hook (before the slow parts)
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 def home_dir() -> Path:
     """Same as approver.config.home_dir (kept stdlib-only here): ~/.horncall, migrating ~/.zug-zug."""
@@ -82,6 +83,29 @@ def is_on() -> bool:
         return False
     until = state.get("on_until")
     return state.get("mode") == "on" and (until is None or time.time() < until)
+
+
+# Same list as approver.entry.REMOTE_AGENTS (this file must not import the package).
+REMOTE_AGENTS = ("claude", "codex", "codebuddy", "gemini", "copilot", "opencode")
+# Same as approver.entry.KILLS_BACKGROUND: `codebuddy -p` takes the detached sender down with it.
+KILLS_BACKGROUND = ("codebuddy",)
+
+
+def remote_foreground(args: list) -> bool:
+    """`event <agent> idle` with remote control on stays in the foreground: its stdout is the agent's answer
+    (the hook waits for the next instruction from the phone). Also for KILLS_BACKGROUND agents, whatever the
+    setting. Reads config.json only; Horncall is on here."""
+    if len(args) < 3 or args[0] != "event" or args[2] != "idle" or args[1] not in REMOTE_AGENTS:
+        return False
+    if args[1] in KILLS_BACKGROUND:
+        return True
+    if os.environ.get("HORNCALL_JOB") == "1":  # a headless job of `serve` never waits for an instruction
+        return False
+    try:
+        config = json.loads((HOME / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and config.get("remote", True) is not False
 
 
 def setup() -> int:
@@ -223,10 +247,15 @@ def main() -> int:
             maybe_auto_update()
         if not venv_python().exists() or not capturing and not is_on():
             return 0  # fast path: let the agent show its normal dialog / carry on
-        if args[:1] == ["event"] and not capturing:
+        if args[:1] == ["event"] and not capturing and not remote_foreground(args):
             log_called("event-called", args)
             run_event_in_background(args)
             return 0
+        if args[:1] == ["event"]:
+            log_called("event-called", args, foreground=True)
+            # The moment the agent called, not when the venv's Python got to it (~1 s later): the status ordering
+            # compares call times, and a next turn's `working` must not look older than this idle.
+            os.environ["HORNCALL_EVENT_T"] = repr(CALLED_AT)
         run_in_venv(args, agent_call=True)
         return 0  # never fail the hook
     if args[:1] == ["setup"]:

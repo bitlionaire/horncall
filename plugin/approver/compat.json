@@ -19,7 +19,7 @@
         "PostToolUse": {"role": "posttool", "matcher": "*", "timeout_s": 15},
         "PostToolUseFailure": {"role": "posttool", "matcher": "*", "timeout_s": 15},
         "UserPromptSubmit": {"role": "working", "timeout_s": 15},
-        "Stop": {"role": "idle", "timeout_s": 15}
+        "Stop": {"role": "idle", "timeout_s": 7260, "continue": {"shape": "{\"decision\": \"block\", \"reason\": text}", "evidence": "docs"}}
       },
       "input_fields": ["tool_name", "tool_input", "cwd", "session_id", "transcript_path"],
       "output": {
@@ -45,7 +45,7 @@
         "BeforeTool": {"role": "permission", "matcher": "run_shell_command|write_file|replace|mcp_.*", "timeout_ms": 1900000},
         "AfterTool": {"role": "posttool", "matcher": "run_shell_command|write_file|replace|mcp_.*", "timeout_ms": 15000},
         "BeforeAgent": {"role": "working", "timeout_ms": 15000},
-        "AfterAgent": {"role": "idle", "timeout_ms": 15000}
+        "AfterAgent": {"role": "idle", "timeout_ms": 7260000, "continue": {"shape": "{\"decision\": \"deny\", \"reason\": text}", "evidence": "docs"}}
       },
       "input_fields": ["tool_name", "tool_input", "cwd", "session_id", "hook_event_name", "transcript_path", "timestamp", "mcp_context", "original_request_name"],
       "output": {"allow": {"decision": "allow"}, "deny": {"decision": "deny", "reason": "..."}},
@@ -56,9 +56,9 @@
       "title": "GitHub Copilot CLI",
       "npm": "@github/copilot",
       "version_command": ["copilot", "--version"],
-      "baseline": {"version": "1.0.105", "evidence": "live", "note": "2026-10-30 on 1.0.105 with the owner's phone: powershell deny (file not created, 'denied by the permission hook') and allow (file created); changelog 1.0.103-105 and hooks reference: no hook changes. 2026-10-21 on 1.0.102: powershell allow x3 (shell, file edit, delete) and deny (the folder survived; Copilot read it as a block); compared with the hooks reference page the same day (docs/AGENTS.md section 6). Not checked live: timeout, subagents, postToolUseFailure"},
+      "baseline": {"version": "1.0.114", "evidence": "live", "note": "2026-11-24 on 1.0.114 with the owner's phone (copilot -p, PowerShell): the waiting status line showed (\"Horncall: answer on your phone\") and the answer after it still parsed; allow (file created); deny with interrupt (file kept, the second step not run, no further reply). 2026-10-30 on 1.0.105 with the owner's phone: powershell deny (file not created, 'denied by the permission hook') and allow (file created); changelog 1.0.103-105 and hooks reference: no hook changes. 2026-10-21 on 1.0.102: powershell allow x3 (shell, file edit, delete) and deny (the folder survived; Copilot read it as a block); compared with the hooks reference page the same day (docs/AGENTS.md section 6). Not checked live: timeout, subagents, postToolUseFailure"},
       "updates": {"mode": "auto", "default_on": true, "opt_out": "/settings autoUpdate off, ~/.copilot/settings.json autoUpdate=false, or flag --no-auto-update (1.0.85); repo/org settings override", "installs": "docs do not distinguish script/Homebrew/WinGet/npm; `copilot update` updates by hand", "source": "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference", "checked": "2026-10-21"},
-      "support": {"policy": "latest", "floor": "1.0.16", "floor_basis": "docs: permissionRequest hook added in 1.0.16 (changelog); input fields between 1.0.16 and the baseline are not verified", "shapes": []},
+      "support": {"policy": "latest", "floor": "1.0.61", "floor_basis": "docs: permissionRequest hook added in 1.0.16; temporary hook progress lines (our waiting status line) in 1.0.61 (changelog 2026-06-09), an older one would read the line as bad output; input fields between 1.0.61 and the baseline are not verified", "shapes": []},
       "docs": {
         "hooks": "https://docs.github.com/en/copilot/reference/hooks-configuration",
         "about": "https://docs.github.com/en/copilot/concepts/agents/coding-agent/about-hooks",
@@ -68,7 +68,7 @@
       "hooks": {
         "permissionRequest": {"role": "permission", "timeout_s": 1900},
         "userPromptSubmitted": {"role": "working", "timeout_s": 15},
-        "agentStop": {"role": "idle", "timeout_s": 15},
+        "agentStop": {"role": "idle", "timeout_s": 7260, "continue": {"shape": "{\"decision\": \"block\", \"reason\": text}", "evidence": "docs"}},
         "postToolUse": {"role": "posttool", "timeout_s": 15},
         "postToolUseFailure": {"role": "posttool", "timeout_s": 15}
       },
@@ -94,7 +94,7 @@
         "PreToolUse": {"role": "permission", "matcher": "request_user_input|request_user_input_async", "timeout_s": 15},
         "PostToolUse": {"role": "posttool", "matcher": "*", "timeout_s": 15},
         "UserPromptSubmit": {"role": "working", "timeout_s": 15},
-        "Stop": {"role": "idle", "timeout_s": 15}
+        "Stop": {"role": "idle", "timeout_s": 7260, "continue": {"shape": "{\"decision\": \"block\", \"reason\": text}", "evidence": "docs"}}
       },
       "input_fields": ["tool_name", "tool_input", "cwd", "session_id", "hook_event_name", "permission_mode", "transcript_path", "turn_id", "model"],
       "output": {
@@ -120,7 +120,7 @@
         "PermissionRequest": {"role": "permission", "matcher": "*", "timeout_s": 1900},
         "PostToolUse": {"role": "posttool", "matcher": "*", "timeout_s": 15},
         "UserPromptSubmit": {"role": "working", "timeout_s": 15},
-        "Stop": {"role": "idle", "timeout_s": 15}
+        "Stop": {"role": "idle", "timeout_s": 7260, "continue": {"shape": "{\"decision\": \"block\", \"reason\": text}", "evidence": "docs"}}
       },
       "input_fields": ["tool_name", "tool_input", "cwd", "session_id", "transcript_path", "tool_use_id", "permission_suggestions"],
       "output": {
@@ -129,33 +129,6 @@
       },
       "no_opinion": "empty stdout, exit 0: CodeBuddy shows its own dialog",
       "watch": ["PermissionRequest (undocumented on the hooks page)", "hookSpecificOutput", "/hooks review after settings changes", "hook timeout (default 60 s, cap not found)", "does it show its own prompt while the hook runs (pc window)", "Windows shell (Git Bash / pwsh)", "auto-review mode calls the hook", "does it import Claude Code hooks (double cards)"]
-    },
-    "crush": {
-      "title": "Crush",
-      "npm": "@charmland/crush",
-      "version_command": ["crush", "--version"],
-      "baseline": {"version": "0.99.0", "evidence": "live", "note": "2026-11-05: docs/hooks/README.md and tool sources read (payload is Claude-like, tool names lower case: bash, edit, multiedit, write, download, fetch, web_fetch, question); live 2026-11-05 on Windows with the owner's phone (Gemini model): crushrc block loaded, PreToolUse sent the bash call, allow from the phone ran it without Crush's own prompt, TurnEnd carried last_assistant_message. A provider error ends the turn with StopFailure, not TurnEnd. Not checked: deny, a long wait, question tool"},
-      "updates": {"mode": "unknown", "default_on": null, "opt_out": "no self-update found in its docs", "installs": "npm, Homebrew, Go, WinGet, Scoop", "source": "https://github.com/charmbracelet/crush/blob/main/README.md", "checked": "2026-11-05"},
-      "support": {"policy": "floor", "floor": "0.99.0", "floor_basis": "its releases: PreToolUse since 0.63 (2026-04-27), crushrc `hook add` since 0.88, TurnStart/TurnEnd since 0.99 (2026-10-29); read, not tested", "shapes": []},
-      "docs": {
-        "hooks": "https://github.com/charmbracelet/crush/blob/main/docs/hooks/README.md",
-        "changelog": "https://github.com/charmbracelet/crush/releases"
-      },
-      "config": {"file": "~/.config/crush/crushrc (%USERPROFILE%\\.config\\crush\\crushrc on Windows; our lines between marker comments)", "env": "XDG_CONFIG_HOME"},
-      "hooks": {
-        "PreToolUse": {"role": "permission", "matcher": "^(bash|edit|multiedit|write|download|fetch|web_fetch|lsp_rename|lsp_replace_symbol|question|mcp_.*)$", "timeout_s": 1900},
-        "PostToolUse": {"role": "posttool", "matcher": "^question$", "timeout_s": 15},
-        "TurnStart": {"role": "working", "timeout_s": 15},
-        "TurnEnd": {"role": "idle", "timeout_s": 15},
-        "StopFailure": {"role": "idle", "timeout_s": 15}
-      },
-      "input_fields": ["event", "hook_event_name", "session_id", "cwd", "tool_name", "tool_input", "tool_use_id", "last_assistant_message"],
-      "output": {
-        "allow": {"decision": "allow"},
-        "deny": {"decision": "deny", "reason": "..."}
-      },
-      "no_opinion": "empty stdout, exit 0: Crush's own permission flow decides (it also fires for tools Crush would let through unasked)",
-      "watch": ["PreToolUse fires before its permission check, for allow-listed tools too", "decision allow/deny", "exit 2 = deny, 49 = halt", "hook timeout (default 30 s; on timeout the call proceeds)", "subagents fire no hooks (outer call does)", "crushrc shell quoting of Windows paths", "question tool (card only)", "legacy JSON hooks"]
     },
     "opencode": {
       "title": "opencode",

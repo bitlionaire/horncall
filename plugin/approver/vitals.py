@@ -268,15 +268,11 @@ def codebuddy(raw: dict) -> dict | None:
     return None  # its chat file's format is not checked yet: no bar rather than a wrong one
 
 
-def crush(raw: dict) -> dict | None:
-    return None  # nothing local found yet for its plan limit or chat memory
-
-
 def opencode(raw: dict) -> dict | None:
     return None  # its session state lives in its server, not in a file we read
 
 
-READERS = {"claude": claude, "codex": codex, "copilot": copilot, "gemini": gemini, "codebuddy": codebuddy, "crush": crush,
+READERS = {"claude": claude, "codex": codex, "copilot": copilot, "gemini": gemini, "codebuddy": codebuddy,
            "opencode": opencode}
 
 

@@ -22,18 +22,6 @@ def test_replies_drop_tilde_fenced_code_and_codex_takes_the_newest_answer(tmp_pa
     assert reply.read("codex", {"transcript_path": path}) == "New answer."
 
 
-def test_crushrc_command_survives_odd_characters_in_a_path(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    launcher = tmp_path / "we$ird`dir" / "approver_launcher.py"
-    launcher.parent.mkdir()
-    launcher.write_text("")  # exists: the plugin-folder install, not pip
-    monkeypatch.setattr(install, "LAUNCHER", launcher)
-    install.install_crush()
-    line = next(l for l in install.crush_rc().read_text(encoding="utf-8").splitlines() if "PreToolUse" in l)
-    assert "\$ird\`dir" in line  # escaped for crushrc's double quotes
-    assert "we$ird`dir" in install.crush_commands()[0]  # and read back as it is
-
-
 def test_a_forgotten_phone_no_longer_counts_in_a_waiting_hook(monkeypatch):
     from approver import phones
     from approver.config import Config

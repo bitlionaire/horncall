@@ -36,7 +36,11 @@ def test_each_ai_gives_its_last_answer(tmp_path, monkeypatch):
 
 def test_long_answers_are_cut_on_a_word():
     text = reply.plain("word " * 100)
-    assert len(text) <= reply.MAX_CHARS + 1 and text.endswith("word\u2026")
+    assert text == "word " * 99 + "word"  # 499 characters fit
+    text = reply.plain("word " * 1000)
+    assert len(text) <= reply.MAX_CHARS and text.endswith("word\u2026")
+    assert reply.plain("x" * 2000) == "x" * (reply.MAX_CHARS - 1) + "\u2026"
+    assert reply.plain("a\ud800b") == "a?b"
     assert reply.plain("```\nonly code\n```") is None
     assert reply.plain("# Heading\n> quote\n1. [link](http://x) and ~~struck~~") == "Heading quote link and struck"
 

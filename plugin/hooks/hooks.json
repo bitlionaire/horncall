@@ -54,8 +54,8 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/run.sh\" event claude idle",
-            "timeout": 15,
-            "async": true
+            "timeout": 7260,
+            "statusMessage": "Horncall: waiting for your phone - move the mouse to take over"
           }
         ]
       }

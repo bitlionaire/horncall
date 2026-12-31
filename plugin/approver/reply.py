@@ -12,7 +12,7 @@ import re
 
 from .vitals import copilot_events, tail_lines
 
-MAX_CHARS = 240
+MAX_CHARS = 1500  # the app accepts no more; protocol.fit_status cuts further when the message is too big
 
 
 def _last(lines: list[str], needle: str, pick) -> str | None:
@@ -78,29 +78,36 @@ def copilot(raw: dict) -> str | None:
 
 
 def given_answer(raw: dict) -> str | None:
-    """Crush (TurnEnd) and CodeBuddy (Stop) hand the final answer over in the hook input itself."""
+    """CodeBuddy (Stop) hands the final answer over in the hook input itself."""
     given = raw.get("last_assistant_message")
     return given if isinstance(given, str) and given.strip() else None
 
 
-READERS = {"claude": claude, "codex": codex, "copilot": copilot, "gemini": gemini, "crush": given_answer,
+READERS = {"claude": claude, "codex": codex, "copilot": copilot, "gemini": gemini,
            "codebuddy": given_answer}
 
 
 def plain(text: str, limit: int = MAX_CHARS) -> str | None:
-    """Markdown answer -> one short plain line: code blocks dropped, marks removed, whitespace folded."""
+    """Markdown answer -> one plain line: code blocks dropped, marks removed, whitespace folded."""
     text = re.sub(r"(```|~~~).*?(\1|$)", " ", text, flags=re.S)  # fenced code, either fence
     text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # [label](link) -> label
     text = re.sub(r"^\s{0,3}(#{1,6}|>|[-*+]|\d+\.)\s+", "", text, flags=re.M)  # headings, quotes, list marks
     text = re.sub(r"(?<!\w)_{1,2}(\S(?:.*?\S)?)_{1,2}(?!\w)", r"\1", text)  # _emphasis_, not snake_case
     text = re.sub(r"[*`~|]+", "", text)
     text = re.sub(r"\s+", " ", text).strip()
+    text = text.encode("utf-8", "replace").decode("utf-8")  # a lone surrogate would stop the whole status
     if not text:
         return None
+    return cut(text, limit)
+
+
+def cut(text: str, limit: int) -> str:
+    """At most `limit` characters, the "…" mark of a cut included; at a word boundary when there is one."""
     if len(text) <= limit:
         return text
-    cut = text[:limit].rsplit(" ", 1)[0] if " " in text[:limit] else text[:limit]
-    return cut.rstrip(" ,;:-") + "…"
+    head = text[:max(limit - 1, 0)]
+    head = head.rsplit(" ", 1)[0] if " " in head else head
+    return head.rstrip(" ,;:-") + "…"
 
 
 def read(agent: str, raw: dict) -> str | None:

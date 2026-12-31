@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -17,6 +19,11 @@ from . import __version__
 USER_AGENT = f"horncall/{__version__}"
 KEEPALIVE_SLACK_S = 60  # ntfy sends keepalives every ~45 s
 STOP_CHECK_S = 8  # a waiting hook asks "does anybody still wait for me?" this often
+MAX_LINE_BYTES = 64 * 1024  # a relay line longer than this is skipped
+MAX_EVENT_DEPTH = 20  # an event nested deeper than this is skipped
+_bad_logged = 0.0
+_CURSOR_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # a relay message id, reused as the reconnect cursor
+_CURSOR_WORDS = ("all", "latest", "none")  # `since` keywords, never an id
 
 
 DEBUG = bool(os.environ.get("HORNCALL_DEBUG") or os.environ.get("ZUGZUG_DEBUG"))
@@ -29,6 +36,39 @@ def _debug(*parts) -> None:
 
 class TransportError(Exception):
     pass
+
+
+def _too_deep(value, limit: int = MAX_EVENT_DEPTH) -> bool:
+    """Iterative depth check (a recursive one could itself overflow)."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > limit:
+                return True
+            for child in (item.values() if isinstance(item, dict) else item):
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+    return False
+
+
+def _bad_event(reason: str) -> None:
+    """Note a skipped relay line (reason only, never content); at most one log line a minute."""
+    global _bad_logged
+    _debug("relay-bad-event", reason)
+    now = time.monotonic()
+    if now - _bad_logged < 60 and _bad_logged:
+        return
+    _bad_logged = now
+    try:
+        from .config import log_path
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": "relay-bad-event", "reason": reason})
+        with path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 class Ntfy:
@@ -61,42 +101,71 @@ class Ntfy:
         """
         cursor: int | str = since
         backoff = 1.0
-        while time.time() < deadline:
+        # The wall-clock deadline is turned into a monotonic one once: a clock jump cannot stretch the wait.
+        end = time.monotonic() + (deadline - time.time())
+
+        def left() -> float:
+            return end - time.monotonic()
+
+        while left() > 0:
             if stop is not None and stop():
                 return
             query = urllib.parse.urlencode({"since": cursor})
             req = urllib.request.Request(f"{self.server}/{topic}/json?{query}",
                                          headers={"User-Agent": USER_AGENT})
-            remaining = deadline - time.time()
+            remaining = left()
             # With a stop check the read times out sooner (and reconnects from the cursor), so it gets asked.
             patience = stop_check_s if stop is not None else KEEPALIVE_SLACK_S
             _debug("subscribe", topic, "since", cursor)
             try:
                 with urllib.request.urlopen(req, timeout=min(remaining, patience) + 1) as resp:
                     backoff = 1.0
-                    while time.time() < deadline:
+                    while left() > 0:
                         if stop is not None and stop():
                             return
-                        line = resp.readline()
+                        line = resp.readline(MAX_LINE_BYTES + 1)
+                        if left() <= 0:
+                            return  # a slow or trickling read came back after the deadline: drop it
                         if not line:
                             break  # server closed the stream; reconnect
+                        if len(line) > MAX_LINE_BYTES:
+                            _bad_event("line-too-long")
+                            while not line.endswith(b"\n") and left() > 0:  # swallow the rest of that line
+                                line = resp.readline(MAX_LINE_BYTES + 1)
+                                if not line:
+                                    break
+                            continue
                         try:
                             event = json.loads(line)
-                        except ValueError:
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(event, dict):
+                            _bad_event("not-an-object")
+                            continue
+                        if _too_deep(event):
+                            _bad_event("too-deep")
                             continue
                         _debug("event", event.get("event"), topic)
                         if event.get("event") == "open" and on_open is not None:
                             callback, on_open = on_open, None
                             callback()
+                            if left() <= 0:
+                                return
                         elif event.get("event") == "message":
-                            cursor = event.get("id", cursor)
-                            yield event.get("message", "")
+                            seen = event.get("id")
+                            if isinstance(seen, str) and _CURSOR_RE.fullmatch(seen) and seen not in _CURSOR_WORDS:
+                                cursor = seen
+                            elif seen is not None:
+                                _bad_event("bad-id")
+                            body = event.get("message", "")
+                            if isinstance(body, str):
+                                yield body
             except socket.timeout:
                 _debug("read timeout, reconnecting")
                 continue
-            except (urllib.error.URLError, OSError) as exc:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
                 _debug("error", exc)
-                time.sleep(min(backoff, max(0.0, deadline - time.time())))
+                time.sleep(min(backoff, max(0.0, left())))
                 backoff = min(backoff * 2, 15)
 
     def latest_versions(self, timeout: float = 5) -> dict | None:

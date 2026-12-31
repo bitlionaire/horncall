@@ -7,9 +7,10 @@ import json
 import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from . import PROTOCOL_VERSION
+from . import PROTOCOL_VERSION, reply
 
 MAX_AGE_S = 600  # messages older than this are rejected (replay window)
 MAX_SKEW_S = 120  # clocks may differ a little; messages further "from the future" are rejected
@@ -53,7 +54,7 @@ DEFAULT_DANGER_PATTERNS = [pattern for pattern, _ in DANGER_RULES]
 # Files whose change can switch off safety (Claude's own permissions, hooks, CI, secrets).
 SENSITIVE_PATH = re.compile(
     r"(^|/)(\.claude/settings[^/]*\.json|\.mcp\.json|\.git/(hooks/|config$)|\.github/workflows/|\.env[^/]*$"
-    r"|\.gemini/settings[^/]*\.json|\.codebuddy/settings[^/]*\.json|crush/crushrc$|opencode/(plugins/|opencode\.jsonc?$)|\.copilot/(hooks/|config\.json$|mcp-config\.json$)|\.codex/(hooks\.json|config\.toml)$)",
+    r"|\.gemini/settings[^/]*\.json|\.codebuddy/settings[^/]*\.json|opencode/(plugins/|opencode\.jsonc?$)|\.copilot/(hooks/|config\.json$|mcp-config\.json$)|\.codex/(hooks\.json|config\.toml)$)",
     re.IGNORECASE)
 
 # Tools we know: anything else (MCP servers, other agents' extras) is judged by the verbs in its name.
@@ -84,7 +85,6 @@ FACTION_RANKS = {
     "copilot": ["Pilot", "Navigator", "Gunner", "Wingman", "Aviator", "Spotter", "Bombardier", "Skyguard"],
     "codex": ["Tinker", "Welder", "Mechanic", "Machinist", "Engineer", "Artificer", "Gearwright", "Forgemaster"],
     "opencode": ["Node", "Peer", "Sysop", "Root", "Daemon", "Kernelist", "Patcher", "Forker"],
-    "crush": ["Corsair", "Buccaneer", "Deckhand", "Boatswain", "Quartermaster", "Swabbie", "Lookout", "Harpooner"],
     "codebuddy": ["Tamer", "Falconer", "Houndmaster", "Wrangler", "Packleader", "Beastcaller", "Trapper", "Herder"],
 }
 
@@ -98,8 +98,10 @@ def codename(session_id: str, agent: str = "claude") -> str:
 
 def path_key(path: str) -> str:
     """Normalised folder path used to look up project labels."""
-    key = os.path.normpath(os.path.abspath(path)).replace("\\", "/").rstrip("/")
-    return key.lower() if os.name == "nt" else key
+    key = os.path.normpath(os.path.abspath(path))
+    if os.name != "nt":
+        return key.rstrip("/")  # a backslash is an ordinary character of a folder name there
+    return key.replace("\\", "/").rstrip("/").lower()
 
 
 def new_id() -> str:
@@ -317,6 +319,22 @@ def fit_to_budget(request: dict, seal_fn, budget: int = BODY_BUDGET) -> str:
         request = {**request, "preview": _short(preview, int(len(preview) * 0.8))}
 
 
+def fit_status(status: dict, seal_fn, budget: int = BODY_BUDGET) -> str:
+    """Seal the status, shortening the AI's reply until the envelope fits into one ntfy message.
+
+    Only the reply gives way: without it the status is sent as it is, so the reply never costs the message."""
+    while True:
+        body = seal_fn(status)
+        text = status.get("reply")
+        if text is None or len(body.encode("utf-8")) <= budget:
+            return body
+        limit = int(len(text) * 0.9)
+        if limit > 1:
+            status = {**status, "reply": reply.cut(text, limit)}
+        else:
+            status = {k: v for k, v in status.items() if k != "reply"}
+
+
 # "pass" = the phone is muted and has no opinion: the agent asks at the PC (an older plugin ignores it and keeps waiting).
 DECISIONS = ("allow", "deny", "pass")
 
@@ -333,7 +351,8 @@ def signed_payload(response: dict) -> bytes:
 
 
 def make_status(hook_input: dict, device: str, agent: str, state: str, since: int, worked_s: int | None = None,
-                labels: dict[str, str] | None = None, seq: int | None = None) -> dict:
+                labels: dict[str, str] | None = None, seq: int | None = None,
+                listen_id: str | None = None, listen_until: int | None = None) -> dict:
     """A unit started ("working") or finished ("idle") a task — the barracks show it with a timer.
 
     seq (plugin 0.8.0+): the order of this chat's starts and ends on the PC's clock — call time in ms, doubled, +1
@@ -353,6 +372,10 @@ def make_status(hook_input: dict, device: str, agent: str, state: str, since: in
         message["label"] = _short(label, 40)
     if worked_s is not None:
         message["worked_s"] = int(worked_s)
+    if listen_id is not None and listen_until is not None:
+        # Plugin 0.9.0+: an idle unit waits for the next instruction from the phone until listen_until.
+        message["listen_id"] = str(listen_id)
+        message["listen_until"] = int(listen_until)
     return message
 
 
@@ -398,3 +421,256 @@ def is_fresh(message: dict, now: float | None = None) -> bool:
         return False
     age = (now or time.time()) - ts
     return -MAX_SKEW_S <= age <= MAX_AGE_S
+
+
+# Next instruction from the phone (plugin 0.9.0+). The encrypted envelope must stay under NTFY_MAX_BODY.
+MAX_PROMPT_CHARS = 1500
+
+
+def make_prompt(listen_id: str, text: str) -> dict:
+    """The phone's next instruction for an idle AI unit (phone -> PC, topic-res)."""
+    return {"v": PROTOCOL_VERSION, "type": "prompt", "id": listen_id, "ts": int(time.time()), "text": text}
+
+
+def make_prompt_end(listen_id: str) -> dict:
+    """The phone has no more instructions for this unit."""
+    return {"v": PROTOCOL_VERSION, "type": "prompt_end", "id": listen_id, "ts": int(time.time())}
+
+
+def signed_prompt_payload(message: dict) -> bytes:
+    """What the phone signs for a prompt (mirrored in Protocol.kt later). The text enters as its SHA-256 hex."""
+    text = message.get("text") or ""
+    if not isinstance(text, str):
+        text = ""
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return (f"horncall-prompt/1|{message.get('id')}|{message.get('type')}|{message.get('ts')}|{digest}"
+            ).encode("utf-8")
+
+
+def read_prompt(message: dict, listen_id: str) -> tuple[str, str | None] | None:
+    """("text", text) for a valid prompt, ("end", None) for prompt_end, None when the message must be ignored.
+
+    Does not verify the signature: the hook does that (phones.judge) before it acts on the text."""
+    if not isinstance(message, dict):
+        return None
+    kind = message.get("type")
+    if kind not in ("prompt", "prompt_end"):
+        return None
+    if message.get("id") != listen_id or not is_fresh(message):
+        return None
+    if kind == "prompt_end":
+        return ("end", None)
+    text = message.get("text")
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text or len(text) > MAX_PROMPT_CHARS:
+        return None
+    return ("text", text)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Stage B ("serve"): the phone starts and resumes AI jobs on the PC. See docs/SPEC.md, "Stage B: serve".
+# Phone -> PC messages (catalog_req, run, resume, job_cancel) are signed by the phone; the readers below only check
+# shape, freshness and field limits. The caller verifies the signature with phones.judge(payload=<signed_*_payload>).
+# Nothing here logs or returns text other than through the reader result.
+# ---------------------------------------------------------------------------------------------------------------
+JOB_STATES = ("queued", "running", "done", "failed", "rejected", "cancelled")
+JOB_REASONS = ("not-allowed", "busy", "bad-sig", "ai-missing", "timeout", "no-session", "bad-request")
+SESSION_STATES = ("waiting", "ended")
+MAX_CATALOG_NAME = 40
+MAX_CATALOG_AIS = 10
+MAX_CATALOG_PROJECTS = 40  # keeps the encrypted envelope under NTFY_MAX_BODY
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9 _.-]{1,40}")  # ai, session, job
+_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,40}")  # message id (ULID-like; no space, no '|')
+_PID_RE = re.compile(r"[0-9a-f]{10}")  # project_id
+
+
+def _match(pattern: re.Pattern, value) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _sha(text) -> str:
+    return hashlib.sha256((text if isinstance(text, str) else "").encode("utf-8")).hexdigest()
+
+
+def project_id(path_or_key: str) -> str:
+    """Stable 10-hex id the phone uses instead of a path (paths never come from the phone)."""
+    return hashlib.sha256(path_key(path_or_key).encode("utf-8")).hexdigest()[:10]
+
+
+# --- PC -> phone -----------------------------------------------------------------------------------------------
+
+def _clean_name(name) -> str:
+    last = re.split(r"[\\/]+", str(name).rstrip("\\/"))[-1]
+    return last[:MAX_CATALOG_NAME]
+
+
+def make_catalog(projects: list, ais: list, request: str | None = None, sessions: list | None = None) -> dict:
+    """projects: [(pid, path_or_name)] or [{"pid":..., "name":...}]; the phone gets the last path segment only.
+    sessions = the handles of the chats that can be resumed now (the phone drops the others); None = not stated."""
+    rows = []
+    for item in projects:
+        pid, name = (item["pid"], item["name"]) if isinstance(item, dict) else item
+        if not _match(_PID_RE, pid):
+            raise ValueError("bad project id")
+        rows.append({"pid": pid, "name": _clean_name(name)})
+        if len(rows) >= MAX_CATALOG_PROJECTS:
+            break
+    names = [a for a in ais if _match(_TOKEN_RE, a)][:MAX_CATALOG_AIS]
+    message = {"v": PROTOCOL_VERSION, "type": "catalog", "id": new_id(), "ts": int(time.time()),
+               "projects": rows, "ais": names}
+    if request:
+        message["request"] = str(request)
+    if sessions is not None:
+        message["sessions"] = [h for h in sessions if _match(_TOKEN_RE, h)]
+    return message
+
+
+def _title(title) -> str | None:
+    """A display name (codename) for a session handle: token charset, at most 40 characters, else dropped."""
+    text = str(title)[:MAX_CATALOG_NAME] if title else ""
+    return text if _match(_TOKEN_RE, text) else None
+
+
+def make_job_state(job: str, state: str, reason: str | None = None, session: str | None = None,
+                   title: str | None = None) -> dict:
+    """job = the id of the run/resume message. reason only with rejected/failed/cancelled (a code, never text).
+    session = the opaque session handle (sessions.handle); title = its display name (the codename), optional."""
+    if state not in JOB_STATES:
+        raise ValueError("unknown job state")
+    if reason is not None and reason not in JOB_REASONS:
+        raise ValueError("unknown reason")
+    message = {"v": PROTOCOL_VERSION, "type": "job_state", "id": new_id(), "ts": int(time.time()),
+               "job": str(job), "state": state}
+    if reason is not None:
+        message["reason"] = reason
+    if session:
+        if not _match(_TOKEN_RE, session):
+            raise ValueError("bad session handle")
+        message["session"] = session
+        if _title(title):
+            message["title"] = _title(title)
+    return message
+
+
+def make_session_state(session: str, state: str, title: str | None = None, ai: str | None = None,
+                       ended: float | None = None) -> dict:
+    if state not in SESSION_STATES:
+        raise ValueError("unknown session state")
+    if not _match(_TOKEN_RE, session):
+        raise ValueError("bad session handle")
+    message = {"v": PROTOCOL_VERSION, "type": "session_state", "id": new_id(), "ts": int(time.time()),
+               "session": session, "state": state}
+    if _title(title):
+        message["title"] = _title(title)
+    if _match(_TOKEN_RE, ai):
+        message["ai"] = ai
+    if ended:
+        message["ended"] = int(ended)
+    return message
+
+
+# --- phone -> PC -----------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Serve:
+    """A phone message that passed the shape checks. `payload` is the exact byte string the phone signed;
+    pass `pub`/`sig` (still in the message dict) to phones.judge(..., payload=signed_<kind>_payload)."""
+    kind: str  # catalog_req | run | resume | job_cancel
+    id: str
+    ts: int
+    project_id: str | None = None
+    ai: str | None = None
+    session: str | None = None
+    job: str | None = None
+    text: str | None = None
+    pub: str | None = None
+    sig: str | None = None
+    payload: bytes = b""
+
+
+def pairing_id(key: str) -> str:
+    """Names the pairing (and so the destination PC) inside every signed command; it does not reveal the key."""
+    return hashlib.sha256(f"horncall-pairing|{key}".encode("utf-8")).hexdigest()[:16]
+
+
+def signed_catalog_req_payload(message: dict, pairing: str) -> bytes:
+    return f"horncall-cat/1|{pairing}|{message.get('id')}|{message.get('ts')}".encode("utf-8")
+
+
+def signed_run_payload(message: dict, pairing: str) -> bytes:
+    return (f"horncall-run/1|{pairing}|{message.get('id')}|{message.get('ts')}|{message.get('project_id')}"
+            f"|{message.get('ai')}|{_sha(message.get('text'))}").encode("utf-8")
+
+
+def signed_resume_payload(message: dict, pairing: str) -> bytes:
+    return (f"horncall-resume/1|{pairing}|{message.get('id')}|{message.get('ts')}|{message.get('session')}"
+            f"|{_sha(message.get('text'))}").encode("utf-8")
+
+
+def signed_cancel_payload(message: dict, pairing: str) -> bytes:
+    return (f"horncall-cancel/1|{pairing}|{message.get('id')}|{message.get('ts')}|{message.get('job')}"
+            ).encode("utf-8")
+
+
+def _base(message, kind: str):
+    """(id, ts, pub, sig) for a fresh message of this kind with a sane id, else None."""
+    if not isinstance(message, dict) or message.get("type") != kind or not is_fresh(message):
+        return None
+    if not _match(_ID_RE, message.get("id")):
+        return None
+    pub, sig = message.get("pub"), message.get("sig")
+    pub = pub if isinstance(pub, str) and "|" not in pub else None
+    sig = sig if isinstance(sig, str) and "|" not in sig else None
+    return message["id"], int(message["ts"]), pub, sig
+
+
+def _text(message) -> str | None:
+    """The text exactly as signed (the signature covers the raw string). The length limit applies to that raw string,
+    blankness is checked on a stripped copy; what is returned is the raw string."""
+    text = message.get("text")
+    if not isinstance(text, str) or len(text) > MAX_PROMPT_CHARS:
+        return None
+    return text if text.strip() else None
+
+
+def read_catalog_req(message, pairing: str) -> Serve | None:
+    base = _base(message, "catalog_req")
+    if base is None:
+        return None
+    return Serve("catalog_req", base[0], base[1], pub=base[2], sig=base[3], payload=signed_catalog_req_payload(message, pairing))
+
+
+def read_run(message, pairing: str) -> Serve | None:
+    base = _base(message, "run")
+    if base is None:
+        return None
+    pid, ai, text = message.get("project_id"), message.get("ai"), _text(message)
+    if not _match(_PID_RE, pid) or not _match(_TOKEN_RE, ai) or text is None:
+        return None
+    return Serve("run", base[0], base[1], project_id=pid, ai=ai, text=text, pub=base[2], sig=base[3],
+                 payload=signed_run_payload(message, pairing))
+
+
+def read_resume(message, pairing: str) -> Serve | None:
+    base = _base(message, "resume")
+    if base is None:
+        return None
+    session, text = message.get("session"), _text(message)
+    if not _match(_TOKEN_RE, session) or text is None:
+        return None
+    return Serve("resume", base[0], base[1], session=session, text=text, pub=base[2], sig=base[3],
+                 payload=signed_resume_payload(message, pairing))
+
+
+def read_job_cancel(message, pairing: str) -> Serve | None:
+    base = _base(message, "job_cancel")
+    if base is None:
+        return None
+    job = message.get("job")
+    if not _match(_TOKEN_RE, job):
+        return None
+    return Serve("job_cancel", base[0], base[1], job=job, pub=base[2], sig=base[3],
+                 payload=signed_cancel_payload(message, pairing))

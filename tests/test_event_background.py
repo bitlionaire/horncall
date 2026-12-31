@@ -44,9 +44,9 @@ def test_claude_task_hooks_are_async_and_permission_hooks_block(tmp_path, monkey
     monkeypatch.setattr(install, "claude_settings", lambda: tmp_path / "settings.json")
     installed = install.claude_definitions()
     for hooks in (plugin, {k: [v] for k, v in installed.items()}):
-        for event in ("UserPromptSubmit", "Stop"):
-            assert all(h.get("async") is True for group in hooks[event] for h in group["hooks"])
-        for event in ("PermissionRequest", "PostToolUse", "PostToolUseFailure"):
+        assert all(h.get("async") is True for group in hooks["UserPromptSubmit"] for h in group["hooks"])
+        # Stop (0.9.0) may wait for the next instruction from the phone and answer: it blocks.
+        for event in ("Stop", "PermissionRequest", "PostToolUse", "PostToolUseFailure"):
             assert not any(h.get("async") for group in hooks[event] for h in group["hooks"])
 
 
@@ -83,11 +83,11 @@ def test_pip_entry_hands_the_event_to_a_detached_process(approver_home, monkeypa
     spawned = []
     monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: spawned.append((cmd, kw)))
     monkeypatch.setattr(entry.sys, "stdin", _Stdin(b"{}"))
-    monkeypatch.setattr(entry.sys, "argv", ["horncall", "event", "codex", "idle"])
+    monkeypatch.setattr(entry.sys, "argv", ["horncall", "event", "codex", "working"])
     assert entry.main() == 0
     [(cmd, kw)] = spawned
     # Not -I: it hid a `pip install --user` from itself (review of 0.7.3); -P on 3.11+ keeps the folder off sys.path.
-    assert cmd[1:] == [*entry.background_flags(), "-m", "approver", "event", "codex", "idle"]
+    assert cmd[1:] == [*entry.background_flags(), "-m", "approver", "event", "codex", "working"]
     assert Path(kw["env"]["HORNCALL_EVENT_INPUT"]).read_bytes() == b"{}"
 
 

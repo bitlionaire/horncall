@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import compat, crypto, install, phones, protocol
-from .config import Config, app_dir, home_dir, write_secret
+from .config import Config, app_dir, forget_serve, home_dir, write_secret
 from .link import Link
 
 MARKETPLACE_ROOT = install.PLUGIN_ROOT.parent  # the unpacked ZIP / repo: .claude-plugin/marketplace.json
@@ -144,13 +144,13 @@ def detect_tools() -> list[Tool]:
         Tool("copilot", "GitHub Copilot CLI", _found("copilot", ".copilot"), install.state("copilot"), _files("copilot"),
              hook("copilot", "Copilot CLI: hooked up — restart it")),
         Tool("codex", "OpenAI Codex CLI", _found("codex", ".codex"), install.state("codex"), _files("codex"),
-             hook("codex", "Codex CLI: hooked up — in Codex open /hooks and switch the 5 Horncall hooks on")),
+             hook("codex", "Codex CLI: hooked up — in Codex open /hooks and switch the 5 Horncall hooks on. "
+                           + install.REAPPROVE_NOTE)),
         Tool("opencode", "opencode", _found("opencode", ".config/opencode"), install.state("opencode"), _files("opencode"),
              hook("opencode", "opencode: plugin added — restart it (it mirrors the questions opencode asks by its own rules)")),
-        Tool("crush", "Crush", _found("crush", ".config/crush"), install.state("crush"), _files("crush"),
-             hook("crush", "Crush: hooked up — restart it")),
         Tool("codebuddy", "CodeBuddy Code", _found("codebuddy", ".codebuddy"), install.state("codebuddy"), _files("codebuddy"),
-             hook("codebuddy", "CodeBuddy Code: hooked up — restart it and approve the Horncall hooks in /hooks")),
+             hook("codebuddy", "CodeBuddy Code: hooked up — restart it and approve the Horncall hooks in /hooks. "
+                               + install.REAPPROVE_NOTE)),
     ]
 
 
@@ -209,7 +209,7 @@ def run(ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
     say(f"Program: {install.target() if install.packaged() else MARKETPLACE_ROOT}\n")
     say("1/4  AI tools on this PC")
     tools = detect_tools()
-    labels = {"here": "hooked up", "elsewhere": "hooked up to an older copy — will be moved here", "missing": "found"}
+    labels = {"here": "hooked up", "elsewhere": "hooked up by an older copy or version — will be updated", "missing": "found"}
     for t in tools:
         say(f"   {'✓' if t.found else '·'} {t.title:20} {labels[t.state] if t.found else 'not found'}")
     notes: list[str] = []
@@ -256,8 +256,14 @@ def run(ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
     say("\n3/4  Phone")
     config = Config.load()
     if config is None:
+        forget_serve()  # a new key starts with nothing allowed
         config = Config(key=crypto.new_key())
         say("   New pairing key created.")
+        config.remote = yes("   Let the phone send the next instruction when a task ends? The computer then waits for it "
+                            f"up to {config.remote_wait_min} min. [Y/n] ")
+    elif not config.remote:
+        say("   Next instruction from the phone: off (turn on: "
+            f"{'horncall' if install.packaged() else 'approver'} remote on)")
     phones.open_pairing(config)
     config.save()
     if auto_update:  # needs the saved config (ZIP installs keep the switch there)

@@ -11,11 +11,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TextIO
 
-from . import agents, compat, crypto, pcdialog, phones, protocol, reply, vitals
+from . import agents, compat, crypto, pcdialog, phones, presence, protocol, reply, sessions, vitals
 from .config import Config, State, home_dir, log_path
 from .link import Link
 
@@ -211,6 +212,14 @@ def run(stdin: TextIO, stdout: TextIO, link_factory=Link, agent: str = "claude")
             dialog = None
         return (marker is not None and not marker.exists()) or (dialog is not None and dialog.answer() is not None)
 
+    progress = adapter.progress(WAIT_WITH_WINDOW if dialog is not None else WAIT_ON_PHONE)
+    if progress:
+        try:
+            stdout.write(progress + "\n")
+            stdout.flush()  # the agent reads it while we wait, not when we exit
+        except (OSError, ValueError):
+            pass
+
     answered_on_pc = False
     on_pc = None
     try:
@@ -305,6 +314,9 @@ def run(stdin: TextIO, stdout: TextIO, link_factory=Link, agent: str = "claude")
 
 
 OFF_DUTY_S = 2 * 3600
+# Shown by an agent that supports a status line while our hook waits (Copilot; Codex has its statusMessage).
+WAIT_ON_PHONE = "Horncall: answer on your phone"
+WAIT_WITH_WINDOW = "Horncall: answer on your phone or in the Horncall window"
 
 
 def _pc_windows_off() -> None:
@@ -346,12 +358,40 @@ MAX_TASK_S = 6 * 3600  # longer "tasks" are sessions that died mid-task: no work
 TASK_FORGET_S = 12 * 3600  # task starts older than this are dropped from tasks.json silently
 
 
-def run_event(stdin: TextIO, agent: str, state_name: str, link_factory=Link) -> int:
+REMOTE_MAX_WAIT_MIN = 120  # install.REMOTE_HOOK_TIMEOUT_S is this + 60 s
+
+
+def remote_active(adapter, config, state) -> bool:
+    """Remote control (0.9.0): a task end waits for the next instruction from the phone and hands it to the agent."""
+    if not (state.is_on() and config is not None and config.remote and adapter.continue_output("x") is not None):
+        return False
+    from . import install
+    # An older version's hook is killed by the AI after seconds: offering the phone a field would be a dead end.
+    return not install.outdated(adapter.name)
+
+
+def _wait_seconds(config) -> int:
+    return max(0, min(int(config.remote_wait_min), REMOTE_MAX_WAIT_MIN) * 60)
+
+
+def run_event(stdin: TextIO, agent: str, state_name: str, link_factory=Link, stdout: TextIO | None = None) -> int:
     """Task start/end hooks (Claude: UserPromptSubmit / Stop): tell the phone the unit's work state.
 
     Only while the mode is on — at the desk you see it yourself, and it would only use up messages.
-    Never prints anything and always exits 0, so the agent carries on untouched.
+    Prints nothing and exits 0, so the agent carries on untouched - except a task end with remote control on
+    (`stdout` given): then it waits for the next instruction from the phone and prints the agent's "go on" answer.
     """
+    if stdout is None or state_name != "idle":
+        return _report_event(stdin, agent, state_name, link_factory)
+    listen: dict = {}
+    with _status_lock():  # only while sending, never while waiting
+        code = _report_event(stdin, agent, state_name, link_factory, listen)
+    if not listen:
+        return code
+    return _wait_for_instruction(stdout, listen, link_factory)
+
+
+def _report_event(stdin: TextIO, agent: str, state_name: str, link_factory=Link, listen: dict | None = None) -> int:
     adapter = agents.get(agent)
     try:
         raw = json.loads(_read_input(stdin))
@@ -404,12 +444,20 @@ def run_event(stdin: TextIO, agent: str, state_name: str, link_factory=Link) -> 
         # A session killed mid-task never says idle; a late idle would count the whole gap as work.
         log("worked-capped", agent=adapter.name, worked_s=worked)
         worked = None
+    announce = {}
+    # A headless job of `serve` (runner sets HORNCALL_JOB) must end with its task: it never waits for the next
+    # instruction. Its status and session record stay as for any other task end.
+    job = os.environ.get("HORNCALL_JOB") == "1"
+    if listen is not None and not job and not late_idle and state_name == "idle" \
+            and remote_active(adapter, config, state):
+        announce = {"listen_id": protocol.new_id(), "listen_until": int(now + _wait_seconds(config))}
     status = protocol.make_status(hook_input, config.device_name, adapter.name, state_name, now, worked, config.labels,
-                                  seq=int(called_at * 1000) * 2 + (1 if state_name == "working" else 0))
+                                  seq=int(called_at * 1000) * 2 + (1 if state_name == "working" else 0), **announce)
     unit_vitals = vitals.read(adapter.name, raw)
     if unit_vitals:
         status["vitals"] = unit_vitals
-    if state_name == "idle" and config.send_replies:
+    # Remote control needs it (owner 2026-12-16): to write the next instruction you must see what the AI answered.
+    if state_name == "idle" and (config.send_replies or remote_active(adapter, config, state)):
         answer = reply.read(adapter.name, raw)
         if answer:
             status["reply"] = answer
@@ -417,9 +465,188 @@ def run_event(stdin: TextIO, agent: str, state_name: str, link_factory=Link) -> 
         link_factory(config.key, config.server).send_status(status)
         log("status", agent=adapter.name, state=state_name, worked_s=worked, session=status.get("session"),
             **({"reply_chars": len(status["reply"])} if "reply" in status else {}))
+        if announce:
+            listen.update(announce, adapter=adapter, config=config, called_at=called_at, status=status,
+                          session_key=str(raw.get("session_id") or raw.get("sessionId") or "?"),
+                          session=status.get("session"))
+        if announce or job and state_name == "idle" and not late_idle and remote_active(adapter, config, state):
+            _remember_session(adapter.name, session_id, raw.get("cwd"), status.get("session"), now, config)
     except Exception as exc:
         log("error", during="status", error=exc.__class__.__name__)
     return 0
+
+
+def _remember_session(agent: str, session_id, cwd, codename, now: int, config) -> None:
+    """Stage B: note the ended session (ids only, never text) so the phone can resume it. Never raises."""
+    try:
+        sessions.record(agent, str(session_id or ""), cwd, str(codename or ""), now,
+                        getattr(config, "resume_ttl_days", sessions.DEFAULT_TTL_DAYS))
+    except Exception:
+        pass
+
+
+def _newer_start(session_key: str, called_at: float) -> bool:
+    """A task start of this session was recorded after the end called at `called_at` (the user typed at the PC)."""
+    try:
+        seen = json.loads(log_path().with_name("status-seq.json").read_text(encoding="utf-8"))
+        t, rank = _event_key(seen.get(session_key))
+    except (OSError, ValueError, AttributeError):
+        return False
+    return rank == 1 and t >= called_at
+
+
+WAIT_FOR_INSTRUCTION = "Horncall: waiting for your next instruction on the phone"
+LISTEN_STOP_EVERY_S = 5
+PRESENCE_EVERY_S = 1
+PRESENCE_GRACE_S = 10  # input in the first seconds is the user still letting go of the PC
+
+
+def _listen_until_input(link, listen: dict, accept, stop) -> tuple[dict | None, float | None]:
+    """link.listen_prompt, given up when somebody uses this PC: (message, None), or (None, seconds waited).
+
+    The relay stream is read in a thread: its read blocks for seconds while nothing arrives, and reconnecting every
+    second or two to look at the keyboard would run into the relay's rate limit. A thread left behind ends at its next
+    stop check, or with the process."""
+    lock = threading.Lock()
+    released = threading.Event()
+    done = threading.Event()
+    result: dict = {}
+
+    def taking(message: dict) -> bool:
+        # Under the lock: an instruction is either taken (and then delivered) or the wait was already released.
+        with lock:
+            if released.is_set() or not accept(message):
+                return False
+            result["taken"] = True
+            return True
+
+    def work() -> None:
+        try:
+            result["message"] = link.listen_prompt(listen["listen_id"], listen["listen_until"], taking,
+                                                   lambda: released.is_set() or stop(), LISTEN_STOP_EVERY_S)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            done.set()
+
+    started = presence.clock()
+    threading.Thread(target=work, daemon=True).start()
+    while not done.wait(PRESENCE_EVERY_S):
+        if presence.input_since(started, PRESENCE_GRACE_S):
+            with lock:
+                if "taken" not in result:
+                    released.set()
+                    return None, presence.clock() - started
+    if "error" in result:
+        raise result["error"]
+    return result["message"], None
+
+
+WITHDRAW_WAIT_S = 3
+
+
+def _withdraw_listening(link, listen: dict) -> None:
+    """The phone shows the waiting field until listen_until: after an early end, send the same "idle" again without
+    it (what was typed there would reach nobody). Without worked_s: the app would count that task twice."""
+    status = {k: v for k, v in listen["status"].items() if k not in ("listen_id", "listen_until", "worked_s")}
+    status.update(id=protocol.new_id(), ts=int(time.time()))
+    if "seq" in status:
+        status["seq"] += 1  # the phone drops the first "idle" if it arrives after this one
+
+    def send() -> None:
+        try:
+            with _status_lock(wait_s=WITHDRAW_WAIT_S):
+                if not _newer_start(listen["session_key"], listen["called_at"]):
+                    link.send_status(status)
+        except Exception as exc:
+            log("error", during="listen-withdraw", error=exc.__class__.__name__)
+
+    # The user is waiting for the chat: a slow relay gets a few seconds, then we leave (the OS frees the lock).
+    worker = threading.Thread(target=send, daemon=True)
+    worker.start()
+    worker.join(WITHDRAW_WAIT_S)
+
+
+def _wait_for_instruction(stdout: TextIO, listen: dict, link_factory=Link) -> int:
+    """After the idle status went out: wait for a signed `prompt` from a trusted phone and print the agent's answer
+    that continues the session with it. Silence (exit 0, empty stdout) on end, timeout or any stop."""
+    adapter, config, listen_id = listen["adapter"], listen["config"], listen["listen_id"]
+    progress = adapter.progress(WAIT_FOR_INSTRUCTION)
+    if progress:
+        try:
+            stdout.write(progress + "\n")
+            stdout.flush()
+        except (OSError, ValueError):
+            pass
+    reason = None
+
+    def stop() -> bool:
+        nonlocal reason
+        if not State.load().is_on():
+            reason = "off"
+        elif _newer_start(listen["session_key"], listen["called_at"]):
+            reason = "newer-start"
+        return reason is not None
+
+    def accept(message: dict) -> bool:
+        if not message.get("pub") or not message.get("sig"):
+            # An instruction becomes the agent's next order: never accept it unsigned (no grace period of older
+            # pairings, which phones.judge allows for answers).
+            log("rejected", id=message.get("id"), reason="unsigned")
+            return False
+        # An instruction never enrols a phone: only one that already answered an approval (or the setup test) is trusted.
+        verdict = phones.judge(config, message, payload=protocol.signed_prompt_payload, allow_join=False)
+        if verdict != "ok":
+            log("rejected", id=message.get("id"), reason=verdict)
+        return verdict == "ok"
+
+    yielded = None
+    try:
+        link = link_factory(config.key, config.server)
+        if config.remote_yield_on_input and presence.idle_seconds() is not None:
+            message, yielded = _listen_until_input(link, listen, accept, stop)
+        else:
+            message = link.listen_prompt(listen_id, listen["listen_until"], accept, stop, LISTEN_STOP_EVERY_S)
+    except Exception as exc:
+        log("error", during="listen", error=exc.__class__.__name__)
+        return 0
+    if yielded is not None:
+        log("wait-yielded", waited_s=int(yielded))
+        _withdraw_listening(link, listen)
+        return 0
+    if message is None:
+        if reason:
+            log("listen-stopped", agent=adapter.name, reason=reason)
+        else:
+            log("listen-timeout", agent=adapter.name)
+        return 0
+    kind, text = protocol.read_prompt(message, listen_id)
+    if kind != "text":
+        log("listen-ended", agent=adapter.name)
+        return 0
+    stale = _stale_reason(listen, message)
+    if stale:
+        log("listen-stopped", agent=adapter.name, reason=stale)
+        return 0
+    _emit(stdout, adapter.continue_output(adapter.phone_instruction(text)))
+    log("prompt-received", agent=adapter.name, chars=len(text), session=listen.get("session"))  # never the text
+    return 0
+
+
+def _stale_reason(listen: dict, message: dict) -> str | None:
+    """Last look at fresh state before the agent is told to continue: why the instruction must be dropped, or None."""
+    if not State.load().is_on():
+        return "mode-off"
+    config = Config.load()
+    if config is None or not config.remote:
+        return "remote-off"
+    if not any(p.get("pub") == message.get("pub") for p in config.phones):
+        return "forgotten"
+    if time.time() >= listen["listen_until"]:
+        return "expired"
+    if _newer_start(listen["session_key"], listen["called_at"]):
+        return "newer-start"
+    return None
 
 
 def _called_at() -> float:
@@ -655,11 +882,13 @@ GO_ON_AFTER_DENY = ("Do not retry it or work around it in another way. Go on wit
 
 def _deny_and_stop(adapter, reason: str, stop: bool = True) -> dict:
     """A deny the user gave (phone or PC window): no workarounds; by default (`deny-stops on`) stop and wait, and
-    Claude Code also ends the turn (`interrupt`, documented for PermissionRequest), like "No" in its own dialog.
-    Not for timeouts: nobody said no there."""
+    Claude Code and Copilot also end the turn (`interrupt`, documented for their permission request hooks), like
+    "No" in their own dialogs. Not for timeouts: nobody said no there."""
     out = adapter.deny(f"{reason} {STOP_AFTER_DENY if stop else GO_ON_AFTER_DENY}")
     if stop and adapter.name == "claude":  # CodeBuddy (its fork) may not know the field: left as it was
         out["hookSpecificOutput"]["decision"]["interrupt"] = True
+    elif stop and adapter.name == "copilot":  # permissionRequest: "with deny, stops the agent entirely"
+        out["interrupt"] = True
     return out
 
 
@@ -697,7 +926,8 @@ def main_event(agent: str, state_name: str) -> int:
             except Exception as exc:
                 log("error", during="direct-hooks", error=exc.__class__.__name__)
             return code
-    return run_event(open(sys.stdin.fileno(), encoding="utf-8", closefd=False), agent, state_name)
+    return run_event(open(sys.stdin.fileno(), encoding="utf-8", closefd=False), agent, state_name,
+                     stdout=open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False))
 
 
 def _sweep_events(folder: Path, older_than_s: int = 3600) -> None:

@@ -44,6 +44,51 @@ def test_codebuddy_gets_no_interrupt_field():
     assert decision["behavior"] == "deny" and "interrupt" not in decision
 
 
+COPILOT_INPUT = {"sessionId": "s1", "cwd": "/tmp", "toolName": "powershell",
+                 "toolInput": {"command": "Remove-Item tmp -Recurse", "description": "Delete tmp"}}
+
+
+def _copilot(transport, **config):
+    """Copilot's view of our stdout: progress lines are dropped, the rest is one JSON answer (or nothing)."""
+    setup(**config)
+    out = io.StringIO()
+    assert hook.run(io.StringIO(json.dumps(COPILOT_INPUT)), out, make_link_factory(transport), agent="copilot") == 0
+    lines = out.getvalue().split("\n")
+    progress = [json.loads(line) for line in lines if line.startswith('{"type": "progress"')]
+    rest = "".join(line for line in lines if not line.startswith('{"type": "progress"'))
+    return progress, (json.loads(rest) if rest else None)
+
+
+def test_copilot_deny_from_the_phone_stops_the_agent():
+    progress, answer = _copilot(phone_answering("deny", "button"), deny_stops=True, pc_dialog=False)
+    assert answer["behavior"] == "deny" and answer["interrupt"] is True and "wait for the user" in answer["message"]
+
+
+def test_copilot_deny_stops_off_has_no_interrupt():
+    _, answer = _copilot(phone_answering("deny", "button"), deny_stops=False, pc_dialog=False)
+    assert answer["behavior"] == "deny" and "interrupt" not in answer
+
+
+def test_copilot_shows_a_one_line_waiting_status_before_the_answer():
+    progress, answer = _copilot(phone_answering("allow", "button"), pc_dialog=False)
+    assert progress == [{"type": "progress", "message": hook.WAIT_ON_PHONE, "temporary": True}]
+    assert answer == {"behavior": "allow"}
+
+
+def test_copilot_waiting_status_alone_is_no_opinion():
+    from test_hook import FakeTransport
+    progress, answer = _copilot(FakeTransport(), timeout_s=0, on_timeout="dialog", pc_dialog=False)
+    assert len(progress) == 1 and answer is None
+
+
+def test_other_agents_print_no_progress_line():
+    setup(deny_stops=True)
+    out = io.StringIO()
+    hook.run(io.StringIO(json.dumps(HOOK_INPUT)), out, make_link_factory(phone_answering("allow", "button")),
+             agent="codex")
+    assert "progress" not in out.getvalue() and json.loads(out.getvalue())
+
+
 def test_pair_open_shows_the_qr_in_the_browser_and_keeps_the_key_out_of_the_chat(monkeypatch, capsys):
     monkeypatch.delenv("SSH_CONNECTION", raising=False)
     monkeypatch.delenv("SSH_TTY", raising=False)

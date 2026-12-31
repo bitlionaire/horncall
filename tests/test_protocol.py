@@ -2,7 +2,8 @@ import time
 
 import pytest
 
-from approver import crypto, protocol
+from approver import crypto, protocol, reply
+from approver.link import Link
 
 
 @pytest.mark.parametrize("command", [
@@ -119,6 +120,41 @@ def test_fit_to_budget_shrinks_large_preview():
     assert opened["preview"].endswith("…") and opened["id"] == req["id"]
 
 
+def _sent_status(reply_text):
+    """What actually leaves the PC for a finished task with a long project and label."""
+    class Relay:
+        def publish(self, topic, body, priority=None):
+            self.topic, self.body = topic, body
+
+    relay = Relay()
+    key = crypto.new_key()
+    link = Link(key, "https://example.invalid", transport=relay)
+    status = protocol.make_status({"session_id": "s", "cwd": "/r/" + "p" * 200}, "PC", "claude", "idle", 1, 5)
+    status["reply"] = reply.plain(reply_text)
+    link.send_status(status)
+    assert len(relay.body.encode("utf-8")) <= protocol.BODY_BUDGET
+    opened = crypto.open_envelope(key, relay.topic, relay.body)
+    assert opened["id"] == status["id"]
+    return opened["reply"]
+
+
+def test_long_ascii_reply_is_sent_whole():
+    text = _sent_status("word " * 1000)
+    assert 1400 < len(text) <= reply.MAX_CHARS and text.endswith("word\u2026")
+
+
+@pytest.mark.parametrize("unit", ["\U0001F600", "\U0001F600 word ", "\u017c", '"\\'])
+def test_long_multibyte_reply_stays_within_the_byte_budget(unit):
+    text = _sent_status(unit * 2000)
+    assert 400 < len(text) < reply.MAX_CHARS and text.endswith("\u2026")
+
+
+def test_status_that_is_too_big_without_the_reply_is_still_sent():
+    status = {"type": "status", "project": "p" * 5000, "reply": "word " * 100}
+    body = protocol.fit_status(status, lambda m: crypto.seal(crypto.new_key(), "ca-x", m))
+    assert body and status["reply"] == "word " * 100  # the caller's message is left as it was
+
+
 def test_mcp_tools_with_destructive_names_are_dangerous():
     def risk(tool):
         return protocol.build_request({"tool_name": tool, "tool_input": {"name": "x"}}, "PC", 60, 1500)["risk"]
@@ -202,3 +238,13 @@ def test_test_request_shows_its_message_not_json():
     # `approver test`: the card showed the raw tool_input JSON (owner 2026-11-13).
     title, preview = protocol.describe("Test", {"description": "Test from approver CLI", "message": "Ready for requests?"}, 400)
     assert (title, preview) == ("Test", "Ready for requests?")
+
+
+def test_a_config_saved_before_remote_control_loads_with_it_off(tmp_path, monkeypatch):
+    from approver.config import Config, config_path
+
+    monkeypatch.setenv("HORNCALL_HOME", str(tmp_path))
+    config_path().parent.mkdir(parents=True, exist_ok=True)
+    config_path().write_text('{"key": "k"}', encoding="utf-8")
+    assert Config.load().remote is False
+    assert Config(key="k").remote is True
