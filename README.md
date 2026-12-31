@@ -74,7 +74,7 @@ horncall install gemini
 | Where | What |
 |---|---|
 | `~/.horncall` | pairing key, trusted phones, on/off mode, log (plugin/ZIP installs also a private `venv`) |
-| Claude Code | the `horncall` plugin, or (pipx) four hooks in `~/.claude/settings.json`; optionally a status line for plan limits |
+| Claude Code | the `horncall` plugin, or (pipx) five hooks in `~/.claude/settings.json`; optionally a status line for plan limits |
 | `~/.gemini/settings.json`, `~/.codex/hooks.json`, `~/.copilot/hooks/horncall.json`, `~/.codebuddy/settings.json` | Horncall hook entries, only for the agents you pick |
 | `~/.config/opencode/plugins/horncall.ts` | a small opencode plugin that passes its questions to the phone |
 
@@ -158,6 +158,18 @@ Copilot or CodeBuddy. It is opt-in and works only in folders you allow on the co
 
 The folder list is not a sandbox: it limits where a task starts, while the AI can reach whatever its permissions and your
 account allow. `allow-dir --auto` (off by default) runs tasks of that folder without asking for approval.
+
+## VS Code status icons
+
+Optional extension: two status bar icons show whether Horncall and Tasks are running, with a short menu.
+Download this repository (Code > Download ZIP, or `git clone`), then:
+
+```
+python tools/install_vscode.py          # --remove uninstalls it
+```
+
+Reload VS Code afterwards. It finds an add-on installed with `setup.cmd` / `setup.sh` by itself; with
+pipx or uv set `horncall.python` and `horncall.pluginDir` in the VS Code settings.
 
 ## How it works
 
