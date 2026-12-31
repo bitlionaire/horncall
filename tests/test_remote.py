@@ -92,7 +92,7 @@ def test_signed_prompt_payload_is_ascii_for_ascii_input():
 
 
 def status_hook_input():
-    return {"cwd": "C:\\work\\demo", "session_id": "s-1"}
+    return {"cwd": "/work/demo", "session_id": "s-1"}  # forward slashes: a folder path on every system
 
 
 def test_make_status_without_listen_fields_has_no_listen_keys():
