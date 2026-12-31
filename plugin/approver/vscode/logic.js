@@ -57,6 +57,17 @@ function venvPython(env, home, platform) {
 }
 
 // Newest first by version number ("0.10.0" after "0.9.1").
+// What `setup` wrote next to the extension (paths.json) is used only while the path exists; a setting wins.
+function choosePython(setting, saved, fallback, exists) {
+  if (setting) return setting;
+  return saved && saved.python && exists(saved.python) ? saved.python : fallback;
+}
+
+function savedDirs(setting, saved, defaults) {
+  if (setting) return [setting];
+  return saved && saved.pluginDir ? [saved.pluginDir, ...defaults] : defaults;
+}
+
 function newestFirst(versions) {
   return [...versions].sort((a, b) => b.localeCompare(a, 'en', { numeric: true }));
 }
@@ -69,4 +80,4 @@ const argv = {
   remove: (id) => ['serve', 'remove', id],
 };
 
-module.exports = { COLORS, reason, colorOf, tasksReason, tasksColorOf, homeDir, appDir, venvPython, newestFirst, argv };
+module.exports = { COLORS, reason, colorOf, tasksReason, tasksColorOf, homeDir, appDir, venvPython, choosePython, savedDirs, newestFirst, argv };

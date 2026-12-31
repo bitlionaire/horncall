@@ -19,11 +19,11 @@
       "properties": {
         "horncall.python": {
           "type": "string", "default": "", "scope": "machine",
-          "markdownDescription": "Python that runs Horncall. Empty: the one in `~/.horncall/venv`."
+          "markdownDescription": "Python that runs Horncall. Empty: the one `horncall setup` used, else `~/.horncall/venv`."
         },
         "horncall.pluginDir": {
           "type": "string", "default": "", "scope": "machine",
-          "markdownDescription": "Folder that holds the `approver` package. Empty: the installed Horncall."
+          "markdownDescription": "Folder that holds the `approver` package. Empty: the one `horncall setup` used, else the installed Horncall."
         }
       }
     }

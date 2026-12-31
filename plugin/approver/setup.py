@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from . import compat, crypto, install, phones, protocol
+from . import compat, crypto, install, phones, protocol, vscode_ext
 from .config import Config, app_dir, forget_serve, home_dir, write_secret
 from .link import Link
 
@@ -172,6 +172,11 @@ def headless() -> bool:
     return sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
+def install_vscode() -> str:
+    vscode_ext.install()
+    return "VS Code: status bar extension installed - reload the window (Developer: Reload Window)"
+
+
 def pairing_page(config: Config, uri: str) -> Path:
     """A local page with a big QR code (consoles draw QR codes badly)."""
     import qrcode
@@ -225,20 +230,35 @@ def run(ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
     statusline = claude.found and install.state("claude-statusline") != "here" and (
         install.state("claude-statusline") == "elsewhere"
         or yes("   Show Claude's plan limit (5 h / week) as HP on the phone? It adds a small status line in Claude Code. [Y/n] "))
+    # The VS Code extension: an installed one is refreshed silently; a new one only when someone says yes
+    # (closed or redirected input is not a yes here, unlike the other questions).
+    vscode = refresh = False
+    try:
+        if vscode_ext.installed():
+            refresh = True
+        elif vscode_ext.extensions_dir().is_dir() and (raw_ask is not input or bool(sys.stdin and sys.stdin.isatty())):
+            vscode = raw_ask("   Install the VS Code extension (Horncall state in the status bar)? [Y/n] "
+                             ).strip().lower() in ("", "y", "yes", "t", "tak")
+    except EOFError:
+        pass
+    except OSError as exc:
+        say(f"   ✗ VS Code extension: {exc}")
     from . import autoupdate
     auto_update = autoupdate.kind() in ("marketplace", "zip") and not autoupdate.is_on() and yes(
         "   Install new Horncall versions automatically (signed releases only)? [Y/n] ")
-    if chosen or statusline:
+    if chosen or statusline or vscode:
         say("\n   This will change:")
         for t in chosen:
             say(f"   • {t.title}: {t.changes}")
         if statusline:
             say(f"   • Claude Code status line: {_files('claude-statusline')}")
+        if vscode:
+            say(f"   • VS Code extension: a folder in {vscode_ext.extensions_dir()}")
         say("   Other settings in those files stay as they are; each file gets a one-time *.horncall-backup copy.")
         me = "horncall" if install.packaged() else f'python "{install.LAUNCHER}"'
         say(f"   (To see the exact entries: {me} install <tool> --print)")
         if not yes("   Continue? [Y/n] "):
-            chosen, statusline = [], False
+            chosen, statusline, vscode = [], False, False
             say("   Nothing changed.")
     for t in chosen:
         try:
@@ -252,6 +272,12 @@ def run(ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
             notes.append("Claude Code: status line added (your previous one, if any, still shows) — HP after the next reply")
         except Exception as exc:
             say(f"   ✗ status line: {exc}")
+    if vscode or refresh:
+        try:
+            notes.append(install_vscode())
+            say("   ✓ VS Code extension")
+        except Exception as exc:  # never fails setup
+            say(f"   ✗ VS Code extension: {exc}")
 
     say("\n3/4  Phone")
     config = Config.load()

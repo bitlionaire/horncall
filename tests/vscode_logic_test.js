@@ -1,7 +1,7 @@
 'use strict';
 const assert = require('assert');
-const logic = require('../vscode/logic');
-const { translator, en, pl } = require('../vscode/strings');
+const logic = require('../plugin/approver/vscode/logic');
+const { translator, en, pl } = require('../plugin/approver/vscode/strings');
 
 const agent = (broken, installed = true) => ({ installed, broken });
 const base = { paired: true, mode: 'on', reachable: true, agents: [agent(false), agent(true, false)] };
@@ -37,3 +37,13 @@ assert.strictEqual(tasks({ ...here, phone_ais: ['claude'] }), 'blue');
 assert.strictEqual(tasks({ ...here, phone_ais: ['codex'] }), 'yellow');
 for (const why of ['tasksOn', 'tasksOff', 'tasksNotHere']) assert.ok(en[why] && pl[why], why);
 console.log('ok');
+
+// paths.json: used while the paths exist, ignored when stale; a setting wins.
+const there = (p) => p === 'saved-python';
+assert.strictEqual(logic.choosePython('', { python: 'saved-python' }, 'venv', there), 'saved-python');
+assert.strictEqual(logic.choosePython('', { python: 'gone' }, 'venv', there), 'venv');
+assert.strictEqual(logic.choosePython('', null, 'venv', there), 'venv');
+assert.strictEqual(logic.choosePython('mine', { python: 'saved-python' }, 'venv', there), 'mine');
+assert.deepStrictEqual(logic.savedDirs('', { pluginDir: 'saved' }, ['app']), ['saved', 'app']);
+assert.deepStrictEqual(logic.savedDirs('', null, ['app']), ['app']);
+assert.deepStrictEqual(logic.savedDirs('mine', { pluginDir: 'saved' }, ['app']), ['mine']);

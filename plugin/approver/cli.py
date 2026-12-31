@@ -662,13 +662,17 @@ def cmd_uninstall(args) -> None:
         print(f"{args.agent}: hook removed" if undo() else f"{args.agent}: no Horncall hook found")
         return
     # Everything this installation added: hooks of every AI, the Claude plugin, the program folder.
-    from . import setup
+    from . import setup, vscode_ext
     for name, (_, undo, _) in install.INSTALLERS.items():
         print(f"{name}: removed" if undo() else f"{name}: nothing to remove")
     for name, undo in install.RETIRED.items():
         if undo():
             print(f"{name}: removed")
     print(setup.uninstall_claude_plugin())
+    try:
+        print("VS Code extension: removed" if vscode_ext.remove() else "VS Code extension: nothing to remove")
+    except OSError as exc:
+        print(f"VS Code extension: not removed ({exc}) - close VS Code and delete it from {vscode_ext.extensions_dir()}")
     print(setup.remove_app_dir())
     print(f"Your pairing and settings stay in {home_dir()} — delete that folder too to remove everything "
           "(or run: approver unpair).")

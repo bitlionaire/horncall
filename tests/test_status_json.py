@@ -119,7 +119,7 @@ def test_slow_server_does_not_block(monkeypatch):
 REAL_REACHABLE = statusjson.reachable
 
 
-@pytest.mark.skipif(not (ROOT / "vscode").is_dir(), reason="no extension in this copy")
+@pytest.mark.skipif(not (ROOT / "tools").is_dir(), reason="no tools in this copy")
 def test_install_script(tmp_path):
     sys.path.insert(0, str(ROOT / "tools"))
     try:
@@ -133,9 +133,9 @@ def test_install_script(tmp_path):
     assert install_vscode.installed(tmp_path) == []
 
 
-@pytest.mark.skipif(not (ROOT / "vscode").is_dir() or not shutil.which("node"), reason="needs vscode/ and node")
+@pytest.mark.skipif(not shutil.which("node"), reason="needs node")
 def test_extension_javascript():
     node = shutil.which("node")
-    for script in sorted((ROOT / "vscode").glob("*.js")):
+    for script in sorted((ROOT / "plugin" / "approver" / "vscode").glob("*.js")):
         subprocess.run([node, "--check", str(script)], check=True, capture_output=True)
     subprocess.run([node, str(ROOT / "tests" / "vscode_logic_test.js")], check=True, capture_output=True)

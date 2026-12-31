@@ -23,20 +23,33 @@ function setting(name) {
   return (found && found.globalValue) || '';
 }
 
+// Written by `setup`: the Python and the folder of the `approver` package it was installed from.
+function savedPaths() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(__dirname, 'paths.json'), 'utf8'));
+  } catch (_) {
+    return null;
+  }
+}
+
+function defaultDirs(env, home) {
+  const dirs = [path.join(logic.appDir(env, home, process.platform), 'plugin')];
+  // Installed only as a Claude Code plugin: its cached copy, newest version first.
+  const claude = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
+  const cache = path.join(claude, 'plugins', 'cache', 'horncall', 'horncall');
+  try {
+    for (const v of logic.newestFirst(fs.readdirSync(cache))) dirs.push(path.join(cache, v, 'plugin'));
+  } catch (_) { /* no such install */ }
+  return dirs;
+}
+
 function findCli() {
   const env = process.env;
   const home = os.homedir();
-  const python = setting('python') || logic.venvPython(env, home, process.platform);
-  const dirs = [setting('pluginDir')].filter(Boolean);
-  if (!dirs.length) {
-    dirs.push(path.join(logic.appDir(env, home, process.platform), 'plugin'));
-    // Installed only as a Claude Code plugin: its cached copy, newest version first.
-    const claude = env.CLAUDE_CONFIG_DIR || path.join(home, '.claude');
-    const cache = path.join(claude, 'plugins', 'cache', 'horncall', 'horncall');
-    try {
-      for (const v of logic.newestFirst(fs.readdirSync(cache))) dirs.push(path.join(cache, v, 'plugin'));
-    } catch (_) { /* no such install */ }
-  }
+  const saved = savedPaths();
+  const python = logic.choosePython(setting('python'), saved,
+    logic.venvPython(env, home, process.platform), fs.existsSync);
+  const dirs = logic.savedDirs(setting('pluginDir'), saved, defaultDirs(env, home));
   const dir = dirs.find((d) => fs.existsSync(path.join(d, 'approver', '__main__.py')));
   return dir && fs.existsSync(python) ? { python, dir } : null;
 }

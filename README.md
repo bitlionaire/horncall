@@ -162,14 +162,10 @@ account allow. `allow-dir --auto` (off by default) runs tasks of that folder wit
 ## VS Code status icons
 
 Optional extension: two status bar icons show whether Horncall and Tasks are running, with a short menu.
-Download this repository (Code > Download ZIP, or `git clone`), then:
-
-```
-python tools/install_vscode.py          # --remove uninstalls it
-```
-
-Reload VS Code afterwards. It finds an add-on installed with `setup.cmd` / `setup.sh` by itself; with
-pipx or uv set `horncall.python` and `horncall.pluginDir` in the VS Code settings.
+`horncall setup` offers it when it finds VS Code (from the ZIP: `setup.cmd` / `sh setup.sh`); run it again to
+refresh it after an update, `horncall uninstall all` removes it. Reload VS Code afterwards. The extension runs the
+Python and add-on that setup used (pipx and uv included); the VS Code settings `horncall.python` and
+`horncall.pluginDir` override that.
 
 ## How it works
 
